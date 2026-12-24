@@ -53,7 +53,7 @@ jobs:
     needs: test
     permissions:
       contents: write
-    uses: eucli-projects/release-workflows/.github/workflows/release-box-artifact.yml@main
+    uses: eucli-projects/eucli-box-release-workflows/.github/workflows/release-box-artifact.yml@main
     with:
       kind: provider-plugin
       artifact_id: ${{ inputs.artifact_id }}
