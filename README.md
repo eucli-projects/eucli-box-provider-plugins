@@ -50,4 +50,4 @@ node <eucli-box-release-workflows>/bin/box-release.mjs --core <release-workflows
 
 首批两款供应商插件的协议适配设计参考并移植自 `magpie-community/plugins`（MIT License）的 `@magpie-community/opencode-zen-free-auth` 与 `@magpie-community/opencode-workbuddy-auth`，使用 Go 完全重写为原生单文件可执行程序。
 
-<!-- edm-dep: eucli-run.json @ 788caa7a9f03 -->
+<!-- edm-dep: eucli-run.json @ c459761df353 -->
