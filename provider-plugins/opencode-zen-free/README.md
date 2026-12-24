@@ -1,3 +1,5 @@
+> 归属：[供应商插件区](../README.md)
+
 # OpenCode Zen Free 供应商插件
 
 `opencode-zen-free` 是 `eucli-box` 的原生 Go 单文件供应商插件，无需账号或付费 Key，直接通过 OpenCode Zen 的免费公共通道聚合调用免费模型。

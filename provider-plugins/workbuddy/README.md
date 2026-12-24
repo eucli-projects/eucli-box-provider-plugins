@@ -1,3 +1,5 @@
+> 归属：[供应商插件区](../README.md)
+
 # WorkBuddy 供应商插件
 
 `workbuddy` 是 `eucli-box` 的原生 Go 单文件供应商插件，支持接入腾讯 WorkBuddy 中国版（`copilot.tencent.com`）与国际版（`www.workbuddy.ai`）。
