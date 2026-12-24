@@ -2,36 +2,25 @@
 
 `eucli-box` 官方供应商插件源码仓库。每个供应商插件均以原生单文件 Go 可执行程序交付，零外部语言运行时依赖，按独立发布物管理、测试、打包并同步到 `eucli-projects/eucli-box-series-release` 统一发行索引。
 
-## 目录结构
-
-```text
-eucli-box-provider-plugins/
-├── go.mod
-├── eucli-run.json
-├── README.md
-├── .github/workflows/release.yml
-└── provider-plugins/
-    ├── README.md
-    ├── opencode-zen-free/          # OpenCode Zen 免费模型聚合插件（免登录）
-    │   ├── manifest.json
-    │   ├── config.json
-    │   ├── changelog.json
-    │   ├── README.md
-    │   ├── cmd/opencode-zen-free/
-    │   └── internal/
-    └── workbuddy/                  # WorkBuddy 登录与多模型插件（支持国内版 / 国际版）
-        ├── manifest.json
-        ├── config.json
-        ├── changelog.json
-        ├── README.md
-        ├── cmd/workbuddy/
-        └── internal/
-```
-
 ## 自治原则
 
 - 插件不依赖宿主源码仓库，也不与其他插件共享内部包；每个插件目录独立自带协议与数据迁移实现。
 - 插件凭据与实例状态只写入宿主分配的 `instanceDataDir`，多实例之间天然隔离，支持同一插件创建多个账号供应商。
+
+## 场景速查
+
+- **本地静态检查与单测**：运行 `eucli-run run eucli-box-provider-plugins vet` 与 `test`（并发竞态检查跑 `test-race`），或直接执行 `go test -count=1 ./provider-plugins/...`。
+- **本地编译全部插件**：运行 `eucli-run run eucli-box-provider-plugins build-all`，编译产物输出至各插件的 `binary/<plugin-id>.exe`。
+- **新增或发布供应商插件**：目录结构约定见 [供应商插件区](provider-plugins/README.md)；发布统一触发 `.github/workflows/release.yml`（预演加 `-f dry_run=true`）。
+
+## 完整总目录
+
+### 一、官方供应商插件（[供应商插件区](provider-plugins/README.md)）
+
+| 插件 | 干嘛的 | 什么时候翻阅 |
+| --- | --- | --- |
+| [opencode-zen-free](provider-plugins/opencode-zen-free/README.md) | OpenCode Zen 免费模型聚合插件（免登录、自动同步免费模型与工具名双向映射） | 修改免费模型同步、请求头构造或流式协议转换时 |
+| [workbuddy](provider-plugins/workbuddy/README.md) | WorkBuddy 多账号多模型插件（支持国内版/国际版、浏览器登录与 API Key、双协议自适应） | 修改 WorkBuddy 认证续期、双协议路由或免费模型筛选时 |
 
 ## 正式发布
 
@@ -60,3 +49,5 @@ node <eucli-box-release-workflows>/bin/box-release.mjs --core <release-workflows
 ## 致谢与许可
 
 首批两款供应商插件的协议适配设计参考并移植自 `magpie-community/plugins`（MIT License）的 `@magpie-community/opencode-zen-free-auth` 与 `@magpie-community/opencode-workbuddy-auth`，使用 Go 完全重写为原生单文件可执行程序。
+
+<!-- edm-dep: eucli-run.json @ 788caa7a9f03 -->
