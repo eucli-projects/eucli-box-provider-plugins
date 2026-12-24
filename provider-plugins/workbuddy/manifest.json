@@ -5,7 +5,7 @@
   "description": "腾讯 WorkBuddy 供应商插件（支持国内版与国际版、浏览器扫码/手机号登录及 API Key，支持免费 DeepSeek 等多模型与多账号实例隔离）",
   "version": "0.1.0",
   "eucliBoxCompatibility": {
-    "minimumVersion": "0.1.0",
+    "minimumVersion": "0.1.41",
     "maximumVersionExclusive": "0.2.0"
   },
   "hosting": {

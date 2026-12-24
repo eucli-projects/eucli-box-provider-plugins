@@ -5,7 +5,7 @@
   "description": "免登录接入 OpenCode Zen 免费模型聚合通道（自动发现最新免费模型并伪装 OpenCode 2.x 客户端协议）",
   "version": "0.1.0",
   "eucliBoxCompatibility": {
-    "minimumVersion": "0.1.0",
+    "minimumVersion": "0.1.41",
     "maximumVersionExclusive": "0.2.0"
   },
   "hosting": {
