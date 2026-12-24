@@ -33,6 +33,30 @@ eucli-box-provider-plugins/
 - 插件不依赖宿主源码仓库，也不与其他插件共享内部包；每个插件目录独立自带协议与数据迁移实现。
 - 插件凭据与实例状态只写入宿主分配的 `instanceDataDir`，多实例之间天然隔离，支持同一插件创建多个账号供应商。
 
+## 正式发布
+
+### 默认方式（云端发布）
+
+通过 GitHub Actions 手动触发 `.github/workflows/release.yml`（`workflow_dispatch`）：
+
+```powershell
+# 预演远端发布与统一索引更新（不修改 GitHub）
+gh workflow run release.yml -f artifact_id=<plugin-id> -f dry_run=true
+
+# 正式发布至本仓 GitHub Releases 并原子更新统一索引
+gh workflow run release.yml -f artifact_id=<plugin-id>
+```
+
+工作流底层调用 `eucli-projects/eucli-box-release-workflows/.github/workflows/release-box-artifact.yml@main`（`kind: provider-plugin`），自动运行插件单元测试、只读源码构包、发布至本仓 GitHub Releases 并原子更新 [eucli-projects/eucli-box-series-release](https://github.com/eucli-projects/eucli-box-series-release) 的 `release-catalog/index.json`（组织公开仓自动继承 `INDEX_REPO_TOKEN`）。
+
+### 可选方式（本地发布）
+
+仅在明确要求本地执行时，使用同一套零依赖域发布引擎 `eucli-projects/eucli-box-release-workflows`（配合 Layer-1 核心仓 `eucli-projects/release-workflows`）：
+
+```powershell
+node <eucli-box-release-workflows>/bin/box-release.mjs --core <release-workflows> --repo . --kind provider-plugin --id <plugin-id> --dry-run
+```
+
 ## 致谢与许可
 
 首批两款供应商插件的协议适配设计参考并移植自 `magpie-community/plugins`（MIT License）的 `@magpie-community/opencode-zen-free-auth` 与 `@magpie-community/opencode-workbuddy-auth`，使用 Go 完全重写为原生单文件可执行程序。
