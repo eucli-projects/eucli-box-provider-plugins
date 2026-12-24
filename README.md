@@ -9,7 +9,7 @@
 
 ## 场景速查
 
-- **本地静态检查与单测**：运行 `eucli-run run eucli-box-provider-plugins vet` 与 `test`（并发竞态检查跑 `test-race`），或直接执行 `go test -count=1 ./provider-plugins/...`。
+- **本地静态检查与单测**：运行 `eucli-run run eucli-box-provider-plugins vet`、`test` 与 `doc-check`（并发竞态检查跑 `test-race`；`doc-check` 执行 `edm check --strict .`，对应云端 `.github/workflows/doc-check.yml` 门禁），或直接执行 `go test -count=1 ./provider-plugins/...`。
 - **本地编译全部插件**：运行 `eucli-run run eucli-box-provider-plugins build-all`，编译产物输出至各插件的 `binary/<plugin-id>.exe`。
 - **新增或发布供应商插件**：目录结构约定见 [供应商插件区](provider-plugins/README.md)；发布统一触发 `.github/workflows/release.yml`（预演加 `-f dry_run=true`）。
 
@@ -50,4 +50,4 @@ node <eucli-box-release-workflows>/bin/box-release.mjs --core <release-workflows
 
 首批两款供应商插件的协议适配设计参考并移植自 `magpie-community/plugins`（MIT License）的 `@magpie-community/opencode-zen-free-auth` 与 `@magpie-community/opencode-workbuddy-auth`，使用 Go 完全重写为原生单文件可执行程序。
 
-<!-- edm-dep: eucli-run.json @ 788caa7a9f03 -->
+<!-- edm-dep: eucli-run.json @ c459761df353 -->

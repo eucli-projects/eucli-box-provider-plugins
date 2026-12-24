@@ -4,6 +4,7 @@
     "vet": "go vet ./provider-plugins/...",
     "test": "go test -count=1 ./provider-plugins/...",
     "test-race": "go test -count=1 -race ./provider-plugins/...",
+    "doc-check": "edm check --strict .",
     "build-all": "go build -o provider-plugins/opencode-zen-free/binary/opencode-zen-free.exe ./provider-plugins/opencode-zen-free/cmd/opencode-zen-free && go build -o provider-plugins/workbuddy/binary/workbuddy.exe ./provider-plugins/workbuddy/cmd/workbuddy"
   }
 }
