@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "version": "0.1.0",
+      "date": "2026-12-24",
+      "changes": [
+        "首次发布：使用 Go 原生重写 WorkBuddy 供应商插件（单文件可执行程序，零外部运行时依赖）。",
+        "支持中国版（copilot.tencent.com）与国际版（www.workbuddy.ai）实例配置、浏览器交互登录轮询、API Key 登录、自动令牌续期与多实例凭据隔离。",
+        "支持免费 DeepSeek / GLM / Kimi / GPT 等模型自动发现、中国版 Claude 原生 Anthropic Messages 通道、上游流式自动聚合与多轮思考签名（extra_fields）保活。"
+      ]
+    }
+  ]
+}

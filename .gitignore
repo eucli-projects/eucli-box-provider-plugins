@@ -1,0 +1,7 @@
+# 编译产物与本地开发临时文件
+provider-plugins/*/binary/
+*.exe
+*.test
+*.out
+.DS_Store
+Thumbs.db

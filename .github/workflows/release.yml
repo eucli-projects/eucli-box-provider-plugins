@@ -1,0 +1,63 @@
+name: Release Provider Plugin
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: 'Provider plugin ID under provider-plugins/<id>'
+        type: choice
+        required: true
+        options:
+          - opencode-zen-free
+          - workbuddy
+      dry_run:
+        description: 'Build, verify, and preview index without mutating GitHub'
+        type: boolean
+        required: false
+        default: false
+      force:
+        description: 'Overwrite existing release assets and same-version index snapshot'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.artifact_id }}-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test (${{ inputs.artifact_id }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run Go tests
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+        run: go test -count=1 "./provider-plugins/${ARTIFACT_ID}/..."
+
+  release:
+    name: Release (${{ inputs.artifact_id }})
+    needs: test
+    permissions:
+      contents: write
+    uses: eucli-projects/release-workflows/.github/workflows/release-box-artifact.yml@main
+    with:
+      kind: provider-plugin
+      artifact_id: ${{ inputs.artifact_id }}
+      dry_run: ${{ inputs.dry_run }}
+      force: ${{ inputs.force }}
+    secrets:
+      INDEX_REPO_TOKEN: ${{ secrets.INDEX_REPO_TOKEN }}

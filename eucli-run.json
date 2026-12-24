@@ -1,0 +1,9 @@
+{
+  "$comment": "eucli-box-provider-plugins 仓库动作清单（eucli-run.json），默认工作目录为仓库根目录。",
+  "actions": {
+    "vet": "go vet ./provider-plugins/...",
+    "test": "go test -count=1 ./provider-plugins/...",
+    "test-race": "go test -count=1 -race ./provider-plugins/...",
+    "build-all": "go build -o provider-plugins/opencode-zen-free/binary/opencode-zen-free.exe ./provider-plugins/opencode-zen-free/cmd/opencode-zen-free && go build -o provider-plugins/workbuddy/binary/workbuddy.exe ./provider-plugins/workbuddy/cmd/workbuddy"
+  }
+}
