@@ -9,7 +9,8 @@
 
 ## 场景速查
 
-- **本地静态检查与单测**：运行 `eucli-run run eucli-box-provider-plugins vet`、`test` 与 `doc-check`（并发竞态检查跑 `test-race`；`doc-check` 执行 `edm check --strict .`，对应云端 `.github/workflows/doc-check.yml` 门禁），或直接执行 `go test -count=1 ./provider-plugins/...`。云端 `.github/workflows/ci.yml` 在 Linux / Windows 双平台自动执行 `go vet`、`go test -count=1 -race` 与全部供应商插件编译校验。
+- **快速本地自检**：运行 `eucli-run run eucli-box-provider-plugins verify-fast`（或直接运行 `go -C .dev-tools run ./cmd/run-actions --root .. verify-fast`，覆盖 `gofmt`/`go vet`/`golangci-lint`、密钥扫描、`edm` 文档体检、单一事实源/多栈 Lint/硬编码超时基线、测试体系元自检与插件/底座全部单测）。
+- **离线全量验收 / 云端 CI**：离线全量运行 `verify-all-local`（含可复现构建、隔离探针、造数验收、基准与占位检查），默认经 `verify-all` 由 `ci-route` 路由至双平台云端 `.github/workflows/ci.yml`；并发竞态检查跑 `test-race`。
 - **本地编译全部插件**：运行 `eucli-run run eucli-box-provider-plugins build-all`，编译产物输出至各插件的 `binary/<plugin-id>.exe`。
 - **新增或发布供应商插件**：目录结构约定见 [供应商插件区](provider-plugins/README.md)；发布统一触发 `.github/workflows/release.yml`（预演加 `-f dry_run=true`）。
 
@@ -21,6 +22,40 @@
 | --- | --- | --- |
 | [opencode-zen-free](provider-plugins/opencode-zen-free/README.md) | OpenCode Zen 免费模型聚合插件（免登录、自动同步免费模型与工具名双向映射） | 修改免费模型同步、请求头构造或流式协议转换时 |
 | [workbuddy](provider-plugins/workbuddy/README.md) | WorkBuddy 多账号多模型插件（支持国内版/国际版、浏览器登录与 API Key、双协议自适应） | 修改 WorkBuddy 认证续期、双协议路由或免费模型筛选时 |
+
+### 二、开发与治理支撑底座（[开发工具总索引](.dev-tools/README.md)）
+
+| 模块 / 工具 | 干嘛的 | 什么时候翻阅 |
+| --- | --- | --- |
+| [共享支撑底座 (`common/`)](.dev-tools/common/README.md) | 零依赖公共支撑：自隔离会话、进程树回收、哨兵目录、零污染守卫、造数引擎与 CI 路由 | 维护或扩展仓库级验证原子时 |
+| [跨平台动作执行器 (`run-actions`)](.dev-tools/cmd/run-actions/README.md) | 按 `eucli-run.json` 顺序编排薄封装动作并带循环调用栈保护 | 维护分层验证入口时 |
+| [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由云端 CI 并保留 `*-local` 兜底 | 排查云端验证路由或离线兜底时 |
+| [测试数据生成器 (`eucli-testdata`)](.dev-tools/cmd/eucli-testdata/README.md) | 确定性外部目录测试数据生成器（`list` / `generate` / `clean`） | 准备隔离测试数据时 |
+
+### 三、独立验证原子（均可独立直调且自带负向反证）
+
+| 验证原子 | 干嘛的 | 覆盖边界 |
+| --- | --- | --- |
+| [静态文档体检 (`verify-doc-check`)](.dev-tools/cmd/verify-doc-check/README.md) | `edm` 严格一跳文档门禁与双项负向反证 | 死链、野文档、一跳深度与依赖锚点 |
+| [静态密钥扫描 (`verify-secret-scan`)](.dev-tools/cmd/verify-secret-scan/README.md) | `gitleaks` 三模式脱敏扫描与陷阱负向反证 | 工作区、暂存区、全历史与官方规则继承 |
+| [静态代码检查 (`verify-static-lint`)](.dev-tools/cmd/verify-static-lint/README.md) | `gofmt`、`go build`、`go vet` 与 `golangci-lint` | 根插件模块与 `.dev-tools` 双模块基线门禁 |
+| [单一事实源基线 (`verify-ssot`)](.dev-tools/cmd/verify-ssot/README.md) | 通用基线 + 模板提示：核对受管版本清单一致性并输出五类单一事实源核查方向 | 跨清单版本漂移/畸形清单拦截及 `template_baseline` 定制引导 |
+| [多栈 Lint 配置基线 (`verify-lint-baseline`)](.dev-tools/cmd/verify-lint-baseline/README.md) | 通用基线 + 模板提示：递归核对 Rust/TS/Python 严格 Lint 配置基线（`LINT-09/10/11`） | 无对应栈自动跳过与 `template_baseline` 定制引导 |
+| [硬编码超时反模式基线 (`verify-timeout-baseline`)](.dev-tools/cmd/verify-timeout-baseline/README.md) | 通用基线 + 模板提示：全仓扫描非测试 Go 与 JS/TS 裸写硬编码超时（`AP-01`） | Go `http.Client.Timeout` / `context.WithTimeout` 拦截与定制引导 |
+| [测试体系元自检 (`verify-test-system`)](.dev-tools/cmd/verify-test-system/README.md) | 校验测试治理体系自身全部硬规范 | 导入与插件同级隔离（`ISO-02`）、原子、`.golangci.yml`/密钥/Git/CI（`CI-01`/`CI-02`）、文件行数（`SIZE-01`）、一跳文档与洁净度 |
+| [隔离与进程树自检 (`verify-isolation`)](.dev-tools/cmd/verify-isolation/README.md) | 真实探针黑盒验证五项隔离与进程树不变量 | 并发、锁/端口冲突、优先级、孙进程清零与零污染 |
+| [测试数据端到端验收 (`verify-testdata`)](.dev-tools/cmd/verify-testdata/README.md) | 校验造数确定性指纹、追加保旧与路径守卫 | 全生命周期与源码树零污染 |
+| [可复现构建验收 (`verify-repro-build`)](.dev-tools/cmd/verify-repro-build/README.md) | 双目录独立缓存验证全部供应商插件二进制 SHA-256 逐字节一致 | 校验 `opencode-zen-free` 与 `workbuddy` 可复现构建及工作区零污染 |
+| [性能基准验收 (`verify-benchmark`)](.dev-tools/cmd/verify-benchmark/README.md) | 预热加多轮采样的中位数/P95 性能门禁原子 | 内置自基准与外部命令基准、绝对阈值与基线回归双重门禁 |
+
+### 四、按仓定制占位入口（运行即提示补全或删除）
+
+| 占位入口 | 对应场景 | 处理方式 |
+| --- | --- | --- |
+| [功能正确性 (`verify-functional`)](.dev-tools/cmd/verify-functional/README.md) | 供应商插件协议契约、异常分支、历史回归与属性/模糊测试 | 运行查看指引；适用时就地替换，不适用直接删除 |
+| [数据迁移与恢复 (`verify-data-migration`)](.dev-tools/cmd/verify-data-migration/README.md) | 插件 `--data-migration` 跨版本升级、凭据兼容与故障恢复安全 | 运行查看指引；适用时就地替换，不适用直接删除 |
+| [云端构建缓存互通 (`verify-build-cache`)](.dev-tools/cmd/verify-build-cache/README.md) | 核对日常 CI 与发版工作流的 Go 构建缓存策略互通 | 运行查看指引；适用时就地落实，不适用直接删除 |
+| [路径与文件名函数化归口 (`verify-path-centralization`)](.dev-tools/cmd/verify-path-centralization/README.md) | 插件配置、数据版本与凭据文件路径统一函数化派生（去硬拼接） | 运行查看指引；适用时就地替换，不适用直接删除 |
 
 ## 正式发布
 
@@ -50,4 +85,4 @@ node <eucli-box-release-workflows>/bin/box-release.mjs --core <release-workflows
 
 首批两款供应商插件的协议适配设计参考并移植自 `magpie-community/plugins`（MIT License）的 `@magpie-community/opencode-zen-free-auth` 与 `@magpie-community/opencode-workbuddy-auth`，使用 Go 完全重写为原生单文件可执行程序。
 
-<!-- edm-dep: eucli-run.json @ c459761df353 -->
+<!-- edm-dep: eucli-run.json @ 23fbfdd6ac19 -->

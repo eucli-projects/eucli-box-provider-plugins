@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -31,6 +32,34 @@ func newExtraTap(store *extraStore, scope string) *extraTap {
 	return &extraTap{store: store, scope: scope, seenIDs: map[string]bool{}}
 }
 
+func (t *extraTap) readContainer(container map[string]any) {
+	if ef, ok := container["extra_fields"].(map[string]any); ok {
+		t.extra = mergeExtraFields(t.extra, ef)
+	}
+	if rc := strOf(container["reasoning_content"]); rc != "" {
+		t.reasoning.WriteString(rc)
+	} else if r := strOf(container["reasoning"]); r != "" {
+		t.reasoning.WriteString(r)
+	}
+	if content := strOf(container["content"]); content != "" {
+		t.text.WriteString(content)
+	}
+	tcs, ok := container["tool_calls"].([]any)
+	if !ok {
+		return
+	}
+	for _, tc := range tcs {
+		tcm, ok := tc.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id := strOf(tcm["id"]); id != "" && !t.seenIDs[id] {
+			t.seenIDs[id] = true
+			t.toolIDs = append(t.toolIDs, id)
+		}
+	}
+}
+
 func (t *extraTap) ReadChunk(chunk map[string]any) {
 	if t == nil {
 		return
@@ -42,30 +71,8 @@ func (t *extraTap) ReadChunk(chunk map[string]any) {
 			continue
 		}
 		for _, key := range []string{"delta", "message"} {
-			container, ok := cm[key].(map[string]any)
-			if !ok {
-				continue
-			}
-			if ef, ok := container["extra_fields"].(map[string]any); ok {
-				t.extra = mergeExtraFields(t.extra, ef)
-			}
-			if rc := strOf(container["reasoning_content"]); rc != "" {
-				t.reasoning.WriteString(rc)
-			} else if r := strOf(container["reasoning"]); r != "" {
-				t.reasoning.WriteString(r)
-			}
-			if content := strOf(container["content"]); content != "" {
-				t.text.WriteString(content)
-			}
-			if tcs, ok := container["tool_calls"].([]any); ok {
-				for _, tc := range tcs {
-					if tcm, ok := tc.(map[string]any); ok {
-						if id := strOf(tcm["id"]); id != "" && !t.seenIDs[id] {
-							t.seenIDs[id] = true
-							t.toolIDs = append(t.toolIDs, id)
-						}
-					}
-				}
+			if container, ok := cm[key].(map[string]any); ok {
+				t.readContainer(container)
 			}
 		}
 	}
@@ -78,59 +85,71 @@ func (t *extraTap) Finish() {
 	t.store.Keep(t.scope, t.extra, t.toolIDs, t.text.String(), t.reasoning.String())
 }
 
+type streamRelayState struct {
+	tap        *extraTap
+	writer     protocol.StreamWriter
+	eventLines []string
+	dataLines  []string
+}
+
+func (s *streamRelayState) consumeLine(rawLine string) error {
+	trimmed := strings.TrimRight(rawLine, "\r\n")
+	if trimmed == "" {
+		return s.flush()
+	}
+	s.eventLines = append(s.eventLines, trimmed)
+	if strings.HasPrefix(trimmed, ":") {
+		return nil
+	}
+	field, content, found := strings.Cut(trimmed, ":")
+	if found && strings.HasPrefix(content, " ") {
+		content = content[1:]
+	}
+	if field == "data" {
+		s.dataLines = append(s.dataLines, content)
+	}
+	return nil
+}
+
+func (s *streamRelayState) flush() error {
+	if len(s.eventLines) == 0 {
+		return nil
+	}
+	rawEvent := strings.Join(s.eventLines, "\n") + "\n\n"
+	if s.tap != nil && len(s.dataLines) > 0 {
+		joined := strings.TrimSpace(strings.Join(s.dataLines, "\n"))
+		if joined != "" && joined != "[DONE]" {
+			var obj map[string]any
+			if json.Unmarshal([]byte(joined), &obj) == nil {
+				s.tap.ReadChunk(obj)
+			}
+		}
+	}
+	s.eventLines = nil
+	s.dataLines = nil
+	return s.writer.SendChunk([]byte(rawEvent))
+}
+
 // relayStream 透传上游 SSE 帧并同步采集 extra_fields 思考签名。
 func relayStream(body io.Reader, tap *extraTap, w protocol.StreamWriter) error {
 	defer tap.Finish()
 	reader := bufio.NewReaderSize(body, 64*1024)
-	var eventLines []string
-	var dataLines []string
-
-	flush := func() error {
-		if len(eventLines) == 0 {
-			return nil
-		}
-		rawEvent := strings.Join(eventLines, "\n") + "\n\n"
-		if tap != nil && len(dataLines) > 0 {
-			joined := strings.TrimSpace(strings.Join(dataLines, "\n"))
-			if joined != "" && joined != "[DONE]" {
-				var obj map[string]any
-				if json.Unmarshal([]byte(joined), &obj) == nil {
-					tap.ReadChunk(obj)
-				}
-			}
-		}
-		eventLines = nil
-		dataLines = nil
-		return w.SendChunk([]byte(rawEvent))
-	}
+	state := &streamRelayState{tap: tap, writer: w}
 
 	for {
 		line, err := reader.ReadString('\n')
 		if len(line) > 0 {
-			trimmed := strings.TrimRight(line, "\r\n")
-			if trimmed == "" {
-				if fErr := flush(); fErr != nil {
-					return fErr
-				}
-			} else {
-				eventLines = append(eventLines, trimmed)
-				if !strings.HasPrefix(trimmed, ":") {
-					field, content, found := strings.Cut(trimmed, ":")
-					if found && strings.HasPrefix(content, " ") {
-						content = content[1:]
-					}
-					if field == "data" {
-						dataLines = append(dataLines, content)
-					}
-				}
+			if cErr := state.consumeLine(line); cErr != nil {
+				return cErr
 			}
 		}
-		if err != nil {
-			if err == io.EOF {
-				return flush()
-			}
-			return err
+		if err == nil {
+			continue
 		}
+		if errors.Is(err, io.EOF) {
+			return state.flush()
+		}
+		return err
 	}
 }
 
@@ -150,118 +169,146 @@ func collapseSSE(body io.Reader, nativeMessages bool, tap *extraTap) ([]byte, er
 	return collapseChatSSE(raw, tap)
 }
 
-func collapseChatSSE(raw []byte, tap *extraTap) ([]byte, error) {
-	out := map[string]any{"object": "chat.completion", "choices": []any{}}
-	type toolSlot struct {
-		index int
-		call  map[string]any
-	}
-	type choiceState struct {
-		choice   map[string]any
-		open     map[int]map[string]any
-		allTools []toolSlot
-	}
-	choicesMap := map[int]*choiceState{}
-	usage := map[string]any{}
+type chatToolSlot struct {
+	index int
+	call  map[string]any
+}
 
-	forEachSSE(raw, func(_ string, data string) {
-		trimmed := strings.TrimSpace(data)
-		if trimmed == "" || trimmed == "[DONE]" {
-			return
-		}
-		var chunk map[string]any
-		if json.Unmarshal([]byte(trimmed), &chunk) != nil {
-			return
-		}
-		tap.ReadChunk(chunk)
-		for _, k := range []string{"id", "created", "model", "system_fingerprint", "service_tier"} {
-			if v, ok := chunk[k]; ok && v != nil {
-				out[k] = v
-			}
-		}
-		if u, ok := chunk["usage"].(map[string]any); ok {
-			for k, v := range u {
-				usage[k] = v
-			}
-		}
-		parts, _ := chunk["choices"].([]any)
-		for _, part := range parts {
-			pm, ok := part.(map[string]any)
-			if !ok {
-				continue
-			}
-			pos := toInt(pm["index"])
-			cs, ok := choicesMap[pos]
-			if !ok {
-				cs = &choiceState{
-					choice: map[string]any{
-						"index":         pos,
-						"message":       map[string]any{"role": "assistant", "content": ""},
-						"finish_reason": nil,
-					},
-					open: map[int]map[string]any{},
-				}
-				choicesMap[pos] = cs
-			}
-			msg := cs.choice["message"].(map[string]any)
-			if delta, ok := pm["delta"].(map[string]any); ok {
-				if r := strOf(delta["role"]); r != "" {
-					msg["role"] = r
-				}
-				for _, k := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
-					if s := strOf(delta[k]); s != "" {
-						msg[k] = strOf(msg[k]) + s
-					}
-				}
-				if tcs, ok := delta["tool_calls"].([]any); ok {
-					for _, tc := range tcs {
-						tcm, ok := tc.(map[string]any)
-						if !ok {
-							continue
-						}
-						tIdx := toInt(tcm["index"])
-						fragID := strOf(tcm["id"])
-						call := cs.open[tIdx]
-						if call == nil || (fragID != "" && strOf(call["id"]) != "" && strOf(call["id"]) != fragID) {
-							call = map[string]any{
-								"type":     "function",
-								"function": map[string]any{"name": "", "arguments": ""},
-							}
-							cs.open[tIdx] = call
-							cs.allTools = append(cs.allTools, toolSlot{index: tIdx, call: call})
-						}
-						if fragID != "" {
-							call["id"] = fragID
-						}
-						if typ := strOf(tcm["type"]); typ != "" {
-							call["type"] = typ
-						}
-						if fn, ok := tcm["function"].(map[string]any); ok {
-							dst := call["function"].(map[string]any)
-							if n := strOf(fn["name"]); n != "" {
-								dst["name"] = strOf(dst["name"]) + n
-							}
-							if a := strOf(fn["arguments"]); a != "" {
-								dst["arguments"] = strOf(dst["arguments"]) + a
-							}
-						}
-					}
-				}
-			}
-			if pm["finish_reason"] != nil {
-				cs.choice["finish_reason"] = pm["finish_reason"]
-			}
-		}
-	})
+type chatChoiceState struct {
+	choice   map[string]any
+	open     map[int]map[string]any
+	allTools []chatToolSlot
+}
 
-	indices := make([]int, 0, len(choicesMap))
-	for idx := range choicesMap {
+type chatCollapseState struct {
+	tap        *extraTap
+	out        map[string]any
+	choicesMap map[int]*chatChoiceState
+	usage      map[string]any
+}
+
+func newChatCollapseState(tap *extraTap) *chatCollapseState {
+	return &chatCollapseState{
+		tap:        tap,
+		out:        map[string]any{"object": "chat.completion", "choices": []any{}},
+		choicesMap: map[int]*chatChoiceState{},
+		usage:      map[string]any{},
+	}
+}
+
+func (s *chatCollapseState) choiceFor(pos int) *chatChoiceState {
+	if cs, ok := s.choicesMap[pos]; ok {
+		return cs
+	}
+	cs := &chatChoiceState{
+		choice: map[string]any{
+			"index":         pos,
+			"message":       map[string]any{"role": "assistant", "content": ""},
+			"finish_reason": nil,
+		},
+		open: map[int]map[string]any{},
+	}
+	s.choicesMap[pos] = cs
+	return cs
+}
+
+func mergeChatToolCallDeltas(cs *chatChoiceState, tcs []any) {
+	for _, tc := range tcs {
+		tcm, ok := tc.(map[string]any)
+		if !ok {
+			continue
+		}
+		tIdx := toInt(tcm["index"])
+		fragID := strOf(tcm["id"])
+		call := cs.open[tIdx]
+		if call == nil || (fragID != "" && strOf(call["id"]) != "" && strOf(call["id"]) != fragID) {
+			call = map[string]any{
+				"type":     "function",
+				"function": map[string]any{"name": "", "arguments": ""},
+			}
+			cs.open[tIdx] = call
+			cs.allTools = append(cs.allTools, chatToolSlot{index: tIdx, call: call})
+		}
+		if fragID != "" {
+			call["id"] = fragID
+		}
+		if typ := strOf(tcm["type"]); typ != "" {
+			call["type"] = typ
+		}
+		fn, ok := tcm["function"].(map[string]any)
+		if !ok {
+			continue
+		}
+		dst := call["function"].(map[string]any)
+		if n := strOf(fn["name"]); n != "" {
+			dst["name"] = strOf(dst["name"]) + n
+		}
+		if a := strOf(fn["arguments"]); a != "" {
+			dst["arguments"] = strOf(dst["arguments"]) + a
+		}
+	}
+}
+
+func applyChatChoiceDelta(cs *chatChoiceState, delta map[string]any) {
+	msg := cs.choice["message"].(map[string]any)
+	if r := strOf(delta["role"]); r != "" {
+		msg["role"] = r
+	}
+	for _, k := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
+		if text := strOf(delta[k]); text != "" {
+			msg[k] = strOf(msg[k]) + text
+		}
+	}
+	if tcs, ok := delta["tool_calls"].([]any); ok {
+		mergeChatToolCallDeltas(cs, tcs)
+	}
+}
+
+func (s *chatCollapseState) consumeData(data string) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" || trimmed == "[DONE]" {
+		return
+	}
+	var chunk map[string]any
+	if json.Unmarshal([]byte(trimmed), &chunk) != nil {
+		return
+	}
+	s.tap.ReadChunk(chunk)
+	for _, k := range []string{"id", "created", "model", "system_fingerprint", "service_tier"} {
+		if v, ok := chunk[k]; ok && v != nil {
+			s.out[k] = v
+		}
+	}
+	if u, ok := chunk["usage"].(map[string]any); ok {
+		for k, v := range u {
+			s.usage[k] = v
+		}
+	}
+	parts, _ := chunk["choices"].([]any)
+	for _, part := range parts {
+		pm, ok := part.(map[string]any)
+		if !ok {
+			continue
+		}
+		cs := s.choiceFor(toInt(pm["index"]))
+		if delta, ok := pm["delta"].(map[string]any); ok {
+			applyChatChoiceDelta(cs, delta)
+		}
+		if pm["finish_reason"] != nil {
+			cs.choice["finish_reason"] = pm["finish_reason"]
+		}
+	}
+}
+
+func (s *chatCollapseState) finalize() ([]byte, error) {
+	indices := make([]int, 0, len(s.choicesMap))
+	for idx := range s.choicesMap {
 		indices = append(indices, idx)
 	}
 	sort.Ints(indices)
 	finalChoices := make([]any, 0, len(indices))
 	for _, idx := range indices {
-		cs := choicesMap[idx]
+		cs := s.choicesMap[idx]
 		if len(cs.allTools) > 0 {
 			sort.SliceStable(cs.allTools, func(i, j int) bool { return cs.allTools[i].index < cs.allTools[j].index })
 			calls := make([]any, 0, len(cs.allTools))
@@ -272,91 +319,118 @@ func collapseChatSSE(raw []byte, tap *extraTap) ([]byte, error) {
 		}
 		finalChoices = append(finalChoices, cs.choice)
 	}
-	out["choices"] = finalChoices
-	if len(usage) > 0 {
-		out["usage"] = usage
+	s.out["choices"] = finalChoices
+	if len(s.usage) > 0 {
+		s.out["usage"] = s.usage
 	}
-	return json.Marshal(out)
+	return json.Marshal(s.out)
 }
 
-func collapseAnthropicSSE(raw []byte) ([]byte, error) {
-	out := map[string]any{
-		"type":          "message",
-		"role":          "assistant",
-		"content":       []any{},
-		"stop_reason":   nil,
-		"stop_sequence": nil,
-	}
-	blocks := map[int]map[string]any{}
-	partialJSON := map[int]string{}
-
-	forEachSSE(raw, func(eventName, data string) {
-		trimmed := strings.TrimSpace(data)
-		if trimmed == "" {
-			return
-		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(trimmed), &obj) != nil {
-			return
-		}
-		typ := firstNonEmpty(strOf(obj["type"]), eventName)
-		switch typ {
-		case "message_start":
-			if msg, ok := obj["message"].(map[string]any); ok {
-				for k, v := range msg {
-					out[k] = v
-				}
-			}
-		case "content_block_start":
-			idx := toInt(obj["index"])
-			if cb, ok := obj["content_block"].(map[string]any); ok {
-				blocks[idx] = cb
-			}
-		case "content_block_delta":
-			idx := toInt(obj["index"])
-			block := blocks[idx]
-			delta, _ := obj["delta"].(map[string]any)
-			if block == nil || delta == nil {
-				return
-			}
-			switch delta["type"] {
-			case "text_delta":
-				block["text"] = strOf(block["text"]) + strOf(delta["text"])
-			case "thinking_delta":
-				block["thinking"] = strOf(block["thinking"]) + strOf(delta["thinking"])
-			case "signature_delta":
-				block["signature"] = strOf(block["signature"]) + strOf(delta["signature"])
-			case "input_json_delta":
-				partialJSON[idx] += strOf(delta["partial_json"])
-			}
-		case "message_delta":
-			if delta, ok := obj["delta"].(map[string]any); ok {
-				for k, v := range delta {
-					out[k] = v
-				}
-			}
-			if u, ok := obj["usage"].(map[string]any); ok {
-				existing, _ := out["usage"].(map[string]any)
-				if existing == nil {
-					existing = map[string]any{}
-				}
-				for k, v := range u {
-					existing[k] = v
-				}
-				out["usage"] = existing
-			}
-		}
+func collapseChatSSE(raw []byte, tap *extraTap) ([]byte, error) {
+	state := newChatCollapseState(tap)
+	forEachSSE(raw, func(_ string, data string) {
+		state.consumeData(data)
 	})
+	return state.finalize()
+}
 
-	indices := make([]int, 0, len(blocks))
-	for idx := range blocks {
+type anthropicCollapseState struct {
+	out         map[string]any
+	blocks      map[int]map[string]any
+	partialJSON map[int]string
+}
+
+func newAnthropicCollapseState() *anthropicCollapseState {
+	return &anthropicCollapseState{
+		out: map[string]any{
+			"type":          "message",
+			"role":          "assistant",
+			"content":       []any{},
+			"stop_reason":   nil,
+			"stop_sequence": nil,
+		},
+		blocks:      map[int]map[string]any{},
+		partialJSON: map[int]string{},
+	}
+}
+
+func (s *anthropicCollapseState) applyBlockDelta(obj map[string]any) {
+	idx := toInt(obj["index"])
+	block := s.blocks[idx]
+	delta, _ := obj["delta"].(map[string]any)
+	if block == nil || delta == nil {
+		return
+	}
+	switch delta["type"] {
+	case "text_delta":
+		block["text"] = strOf(block["text"]) + strOf(delta["text"])
+	case "thinking_delta":
+		block["thinking"] = strOf(block["thinking"]) + strOf(delta["thinking"])
+	case "signature_delta":
+		block["signature"] = strOf(block["signature"]) + strOf(delta["signature"])
+	case "input_json_delta":
+		s.partialJSON[idx] += strOf(delta["partial_json"])
+	}
+}
+
+func (s *anthropicCollapseState) applyMessageDelta(obj map[string]any) {
+	if delta, ok := obj["delta"].(map[string]any); ok {
+		for k, v := range delta {
+			s.out[k] = v
+		}
+	}
+	u, ok := obj["usage"].(map[string]any)
+	if !ok {
+		return
+	}
+	existing, _ := s.out["usage"].(map[string]any)
+	if existing == nil {
+		existing = map[string]any{}
+	}
+	for k, v := range u {
+		existing[k] = v
+	}
+	s.out["usage"] = existing
+}
+
+func (s *anthropicCollapseState) consumeEvent(eventName, data string) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" {
+		return
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(trimmed), &obj) != nil {
+		return
+	}
+	typ := firstNonEmpty(strOf(obj["type"]), eventName)
+	switch typ {
+	case "message_start":
+		if msg, ok := obj["message"].(map[string]any); ok {
+			for k, v := range msg {
+				s.out[k] = v
+			}
+		}
+	case "content_block_start":
+		if cb, ok := obj["content_block"].(map[string]any); ok {
+			s.blocks[toInt(obj["index"])] = cb
+		}
+	case "content_block_delta":
+		s.applyBlockDelta(obj)
+	case "message_delta":
+		s.applyMessageDelta(obj)
+	}
+}
+
+func (s *anthropicCollapseState) finalize() ([]byte, error) {
+	indices := make([]int, 0, len(s.blocks))
+	for idx := range s.blocks {
 		indices = append(indices, idx)
 	}
 	sort.Ints(indices)
 	content := make([]any, 0, len(indices))
 	for _, idx := range indices {
-		block := blocks[idx]
-		if rawJSON, ok := partialJSON[idx]; ok && strings.TrimSpace(rawJSON) != "" {
+		block := s.blocks[idx]
+		if rawJSON, ok := s.partialJSON[idx]; ok && strings.TrimSpace(rawJSON) != "" {
 			var parsed any
 			if json.Unmarshal([]byte(rawJSON), &parsed) == nil {
 				block["input"] = parsed
@@ -364,8 +438,14 @@ func collapseAnthropicSSE(raw []byte) ([]byte, error) {
 		}
 		content = append(content, block)
 	}
-	out["content"] = content
-	return json.Marshal(out)
+	s.out["content"] = content
+	return json.Marshal(s.out)
+}
+
+func collapseAnthropicSSE(raw []byte) ([]byte, error) {
+	state := newAnthropicCollapseState()
+	forEachSSE(raw, state.consumeEvent)
+	return state.finalize()
 }
 
 func forEachSSE(raw []byte, fn func(eventName, data string)) {

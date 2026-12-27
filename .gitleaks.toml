@@ -1,0 +1,30 @@
+# 通用静态密钥扫描最小基线（与 eucli-repo-base 对齐）。
+#
+# 显式继承 gitleaks 官方默认规则集，源码、测试与 Git 历史统一复用上游高置信度规则；
+# 严禁将测试目录整体加入白名单。路径正则统一使用 [\\/]，兼容 Windows 与 Git 路径。
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "仅排除通用临时缓存与非文本编译产物；测试目录永不整体排除。"
+paths = [
+  # 通用临时与缓存目录
+  '''(?:^|[\\/])\.tmp[\\/]''',
+  '''(?:^|[\\/])\.cache[\\/]''',
+
+  # 非文本二进制产物
+  '''(?i)\.exe$''',
+  '''(?i)\.dll$''',
+  '''(?i)\.pdb$''',
+]
+
+[[allowlists]]
+description = "仅豁免既有历史提交 788caa7a9f03a9ec3de80829e4d0b3dbe7bfe04c 中已改为运行时拼接的合成占位值（严格 AND 限定提交与字面量，不豁免任何目录或新改动）。"
+condition = "AND"
+commits = [
+  "788caa7a9f03a9ec3de80829e4d0b3dbe7bfe04c",
+]
+regexes = [
+  '''\bck_1234567890\b''',
+]

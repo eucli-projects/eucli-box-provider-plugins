@@ -41,6 +41,22 @@ func unflagText(s string) string {
 	return s
 }
 
+func normalizeAssistantMessage(m map[string]any, needCallSpace bool) {
+	if rc, ok := m["reasoning_content"].(string); ok && rc != "" {
+		if existing, _ := m["reasoning"].(string); existing == "" {
+			m["reasoning"] = rc
+		}
+	}
+	delete(m, "reasoning_content")
+	delete(m, "reasoning_details")
+	if !needCallSpace {
+		return
+	}
+	if tcs, ok := m["tool_calls"].([]any); ok && len(tcs) > 0 && isEmptyContent(m["content"]) {
+		m["content"] = " "
+	}
+}
+
 func prepareChatBody(chat map[string]any, hideAgent bool, defaultEffort string) {
 	chat["stream"] = true
 	if v, ok := chat["max_completion_tokens"]; ok {
@@ -75,18 +91,7 @@ func prepareChatBody(chat map[string]any, hideAgent bool, defaultEffort string) 
 
 		// 历史推理字段从 reasoning_content 映射到 reasoning
 		if m["role"] == "assistant" {
-			if rc, ok := m["reasoning_content"].(string); ok && rc != "" {
-				if existing, _ := m["reasoning"].(string); existing == "" {
-					m["reasoning"] = rc
-				}
-			}
-			delete(m, "reasoning_content")
-			delete(m, "reasoning_details")
-			if needCallSpace {
-				if tcs, ok := m["tool_calls"].([]any); ok && len(tcs) > 0 && isEmptyContent(m["content"]) {
-					m["content"] = " "
-				}
-			}
+			normalizeAssistantMessage(m, needCallSpace)
 		}
 
 		if hideAgent && m["role"] != "tool" {
@@ -601,6 +606,48 @@ func (s *extraStore) forgetLocked(turnID uint64) {
 	}
 }
 
+func collectAssistantToolCallIDs(m map[string]any) []string {
+	tcs, ok := m["tool_calls"].([]any)
+	if !ok {
+		return nil
+	}
+	var ids []string
+	for _, tc := range tcs {
+		tcm, ok := tc.(map[string]any)
+		if !ok {
+			continue
+		}
+		if id := strOf(tcm["id"]); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (s *extraStore) injectMessageLocked(m map[string]any, scope string) bool {
+	if _, hasExtra := m["extra_fields"].(map[string]any); hasExtra {
+		return false
+	}
+	ids := collectAssistantToolCallIDs(m)
+	said := firstNonEmpty(strOf(m["reasoning"]), strOf(m["reasoning_content"]))
+	for _, a := range extraAnchors(ids, extractPlainText(m["content"]), said) {
+		turnID, ok := s.index[scope+"\n"+a]
+		if !ok {
+			continue
+		}
+		entry := s.turns[turnID]
+		if entry == nil {
+			continue
+		}
+		m["extra_fields"] = deepCloneMap(entry.extra)
+		if strings.TrimSpace(said) == "" && entry.reasoning != "" {
+			m["reasoning"] = entry.reasoning
+		}
+		return true
+	}
+	return false
+}
+
 func (s *extraStore) Inject(chat map[string]any, scope string) int {
 	if scope == "" {
 		return 0
@@ -620,38 +667,8 @@ func (s *extraStore) Inject(chat map[string]any, scope string) int {
 		if !ok || m["role"] != "assistant" {
 			continue
 		}
-		if _, hasExtra := m["extra_fields"].(map[string]any); hasExtra {
-			continue
-		}
-		var ids []string
-		if tcs, ok := m["tool_calls"].([]any); ok {
-			for _, tc := range tcs {
-				if tcm, ok := tc.(map[string]any); ok {
-					if id := strOf(tcm["id"]); id != "" {
-						ids = append(ids, id)
-					}
-				}
-			}
-		}
-		said := strOf(m["reasoning"])
-		if said == "" {
-			said = strOf(m["reasoning_content"])
-		}
-		for _, a := range extraAnchors(ids, extractPlainText(m["content"]), said) {
-			turnID, ok := s.index[scope+"\n"+a]
-			if !ok {
-				continue
-			}
-			entry := s.turns[turnID]
-			if entry == nil {
-				continue
-			}
-			m["extra_fields"] = deepCloneMap(entry.extra)
-			if strings.TrimSpace(said) == "" && entry.reasoning != "" {
-				m["reasoning"] = entry.reasoning
-			}
+		if s.injectMessageLocked(m, scope) {
 			injected++
-			break
 		}
 	}
 	return injected

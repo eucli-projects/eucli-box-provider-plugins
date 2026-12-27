@@ -61,8 +61,11 @@ func isNewerOrEqual(a, b string) bool {
 	return true
 }
 
-func fetchLatestVersion(ctx context.Context, client *http.Client, endpoint string, current string) string {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+func fetchLatestVersion(ctx context.Context, client *http.Client, endpoint string, current string, timeout time.Duration) string {
+	if timeout <= 0 {
+		timeout = defaultVersionProbeTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?current="+url.QueryEscape(current), nil)
 	if err != nil {
@@ -124,67 +127,77 @@ func remotePath(value string) string {
 	return ""
 }
 
+func resolveGitCommonDir(dir, dotGit string, info os.FileInfo) (string, bool) {
+	if info.IsDir() {
+		return dotGit, true
+	}
+	raw, err := os.ReadFile(dotGit)
+	if err != nil {
+		return "", false
+	}
+	m := gitdirLineRe.FindSubmatch(raw)
+	if len(m) < 2 {
+		return "", false
+	}
+	own := strings.TrimSpace(string(m[1]))
+	if !filepath.IsAbs(own) {
+		own = filepath.Join(dir, own)
+	}
+	cdir, err := os.ReadFile(filepath.Join(own, "commondir"))
+	if err != nil {
+		return own, true
+	}
+	rel := strings.TrimSpace(string(cdir))
+	if rel == "" {
+		return own, true
+	}
+	if filepath.IsAbs(rel) {
+		return rel, true
+	}
+	return filepath.Join(own, rel), true
+}
+
+func extractGitRemoteURL(configPath string) string {
+	cfgBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		return ""
+	}
+	var firstURL, originURL string
+	for _, m := range gitRemoteBlockRe.FindAllStringSubmatch(string(cfgBytes), -1) {
+		if len(m) < 3 {
+			continue
+		}
+		um := gitURLRe.FindStringSubmatch(m[2])
+		if len(um) < 2 {
+			continue
+		}
+		u := strings.TrimSpace(um[1])
+		if firstURL == "" {
+			firstURL = u
+		}
+		if m[1] == "origin" {
+			originURL = u
+			break
+		}
+	}
+	if originURL != "" {
+		return originURL
+	}
+	return firstURL
+}
+
 func findRepository(directory string) *repoInfo {
 	dir := directory
 	for {
 		dotGit := filepath.Join(dir, ".git")
 		info, err := os.Stat(dotGit)
 		if err == nil {
-			common := dotGit
-			if !info.IsDir() {
-				raw, err := os.ReadFile(dotGit)
-				if err != nil {
-					return &repoInfo{Root: dir}
-				}
-				m := gitdirLineRe.FindSubmatch(raw)
-				if len(m) < 2 {
-					return &repoInfo{Root: dir}
-				}
-				gitdir := strings.TrimSpace(string(m[1]))
-				own := gitdir
-				if !filepath.IsAbs(own) {
-					own = filepath.Join(dir, own)
-				}
-				common = own
-				if cdir, err := os.ReadFile(filepath.Join(own, "commondir")); err == nil {
-					rel := strings.TrimSpace(string(cdir))
-					if rel != "" {
-						if filepath.IsAbs(rel) {
-							common = rel
-						} else {
-							common = filepath.Join(own, rel)
-						}
-					}
-				}
-			}
-			cfgBytes, err := os.ReadFile(filepath.Join(common, "config"))
-			if err != nil {
+			common, ok := resolveGitCommonDir(dir, dotGit, info)
+			if !ok {
 				return &repoInfo{Root: dir}
 			}
-			matches := gitRemoteBlockRe.FindAllStringSubmatch(string(cfgBytes), -1)
-			var firstURL, originURL string
-			for _, m := range matches {
-				if len(m) < 3 {
-					continue
-				}
-				um := gitURLRe.FindStringSubmatch(m[2])
-				if len(um) < 2 {
-					continue
-				}
-				u := strings.TrimSpace(um[1])
-				if firstURL == "" {
-					firstURL = u
-				}
-				if m[1] == "origin" {
-					originURL = u
-					break
-				}
-			}
-			picked := originURL
-			if picked == "" {
-				picked = firstURL
-			}
-			return &repoInfo{Root: dir, Remote: remotePath(picked)}
+			remote := remotePath(extractGitRemoteURL(filepath.Join(common, "config")))
+			return &repoInfo{Root: dir, Remote: remote}
 		}
 		up := filepath.Dir(dir)
 		if up == dir {
@@ -303,6 +316,30 @@ func headerFold(headers map[string]string, name string) string {
 	return ""
 }
 
+func firstUserMessageSignal(body map[string]any) string {
+	rawMsgs := body["messages"]
+	if rawMsgs == nil {
+		rawMsgs = body["input"]
+	}
+	if s, ok := rawMsgs.(string); ok {
+		return s
+	}
+	msgs, ok := rawMsgs.([]any)
+	if !ok {
+		return ""
+	}
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok || m["role"] != "user" {
+			continue
+		}
+		if b, err := json.Marshal(m["content"]); err == nil && len(b) > 0 && string(b) != "null" {
+			return string(b)
+		}
+	}
+	return ""
+}
+
 func (t *identityTracker) SessionID(headers map[string]string, body map[string]any) string {
 	signal := ""
 	for _, name := range []string{"x-opencode-session", "x-opencode-session-id", "x-session-affinity", "x-session-id", "conversation-id"} {
@@ -322,22 +359,7 @@ func (t *identityTracker) SessionID(headers map[string]string, body map[string]a
 		return signal
 	}
 	if signal == "" {
-		rawMsgs := body["messages"]
-		if rawMsgs == nil {
-			rawMsgs = body["input"]
-		}
-		if msgs, ok := rawMsgs.([]any); ok {
-			for _, item := range msgs {
-				if m, ok := item.(map[string]any); ok && m["role"] == "user" {
-					if b, err := json.Marshal(m["content"]); err == nil && len(b) > 0 && string(b) != "null" {
-						signal = string(b)
-						break
-					}
-				}
-			}
-		} else if s, ok := rawMsgs.(string); ok {
-			signal = s
-		}
+		signal = firstUserMessageSignal(body)
 		if signal == "" {
 			return t.opencodeID("ses", true)
 		}

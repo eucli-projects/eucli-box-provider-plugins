@@ -178,11 +178,17 @@ func containsString(list []string, target string) bool {
 	return false
 }
 
-func (d *Driver) fetchLiveModels(ctx context.Context, site Site, acct *Account) ([]discoveredModel, error) {
-	if acct.Source == "key" && !remoteConfigAllowedForKey(acct.Access) {
-		return builtinModelsForSite(site), nil
-	}
-	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+type remoteConfigData struct {
+	Models          []configModelItem `json:"models"`
+	ModelPromotions []modelPromotion  `json:"modelPromotions"`
+	Agents          []struct {
+		Name   string   `json:"name"`
+		Models []string `json:"models"`
+	} `json:"agents"`
+}
+
+func (d *Driver) fetchRemoteConfig(ctx context.Context, site Site, acct *Account) (*remoteConfigData, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, d.modelConfigTimeout)
 	defer cancel()
 	endpoint := site.EndpointFor(acct)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint+"/v3/config", nil)
@@ -201,16 +207,9 @@ func (d *Driver) fetchLiveModels(ctx context.Context, site Site, acct *Account) 
 		return nil, err
 	}
 	var env struct {
-		Code any    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			Models          []configModelItem `json:"models"`
-			ModelPromotions []modelPromotion  `json:"modelPromotions"`
-			Agents          []struct {
-				Name   string   `json:"name"`
-				Models []string `json:"models"`
-			} `json:"agents"`
-		} `json:"data"`
+		Code any              `json:"code"`
+		Msg  string           `json:"msg"`
+		Data remoteConfigData `json:"data"`
 	}
 	_ = json.Unmarshal(raw, &env)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -219,14 +218,66 @@ func (d *Driver) fetchLiveModels(ctx context.Context, site Site, acct *Account) 
 	if code := parseCodeInt(env.Code); code != 0 {
 		return nil, fmt.Errorf("%s config error: %s (%d)", site.Name, env.Msg, code)
 	}
+	return &env.Data, nil
+}
 
-	byID := make(map[string]configModelItem, len(env.Data.Models))
-	for _, m := range env.Data.Models {
+func (d *Driver) fetchEnterpriseCustomModels(ctx context.Context, site Site, acct *Account) []configModelItem {
+	entID := strings.TrimSpace(acct.EnterpriseID)
+	if entID == "" {
+		return nil
+	}
+	entCtx, entCancel := context.WithTimeout(ctx, d.enterpriseModelsTimeout)
+	defer entCancel()
+	entURL := site.EndpointFor(acct) + "/console/enterprises/" + url.PathEscape(entID) + "/config/models"
+	entReq, err := http.NewRequestWithContext(entCtx, http.MethodGet, entURL, nil)
+	if err != nil {
+		return nil
+	}
+	signHeaders(site, acct, entReq.Header)
+	entReq.Header.Set("Accept", "application/json")
+	entResp, err := d.client.Do(entReq)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = entResp.Body.Close() }()
+	if entResp.StatusCode < 200 || entResp.StatusCode >= 300 {
+		return nil
+	}
+	entRaw, err := io.ReadAll(io.LimitReader(entResp.Body, 2*1024*1024))
+	if err != nil {
+		return nil
+	}
+	var entEnv struct {
+		Code any               `json:"code"`
+		Data []configModelItem `json:"data"`
+	}
+	if json.Unmarshal(entRaw, &entEnv) != nil || parseCodeInt(entEnv.Code) != 0 {
+		return nil
+	}
+	return entEnv.Data
+}
+
+func buildDiscoveredModel(site Site, id string, item *configModelItem, promotions []modelPromotion, now time.Time) discoveredModel {
+	proto := "openai"
+	if site.NativeMessages(id) {
+		proto = "anthropic_latest"
+	}
+	entry := discoveredModel{ID: id, Name: id, Protocol: proto}
+	if item != nil {
+		entry.Name = firstNonEmpty(item.Name, id)
+		entry.Free = isModelFree(*item, promotions, now)
+		entry.Efforts, entry.DefaultEffort = extractEfforts(*item, site)
+	}
+	return entry
+}
+
+func assembleLiveModels(site Site, cfg *remoteConfigData, enterpriseModels []configModelItem, now time.Time) []discoveredModel {
+	byID := make(map[string]configModelItem, len(cfg.Models))
+	for _, m := range cfg.Models {
 		if strings.TrimSpace(m.ID) != "" {
 			byID[m.ID] = m
 		}
 	}
-	now := time.Now()
 	seen := map[string]bool{}
 	var out []discoveredModel
 	addModel := func(id string, item *configModelItem) {
@@ -235,21 +286,11 @@ func (d *Driver) fetchLiveModels(ctx context.Context, site Site, acct *Account) 
 			return
 		}
 		seen[id] = true
-		proto := "openai"
-		if site.NativeMessages(id) {
-			proto = "anthropic_latest"
-		}
-		entry := discoveredModel{ID: id, Name: id, Protocol: proto}
-		if item != nil {
-			entry.Name = firstNonEmpty(item.Name, id)
-			entry.Free = isModelFree(*item, env.Data.ModelPromotions, now)
-			entry.Efforts, entry.DefaultEffort = extractEfforts(*item, site)
-		}
-		out = append(out, entry)
+		out = append(out, buildDiscoveredModel(site, id, item, cfg.ModelPromotions, now))
 	}
 
 	hasCLI := false
-	for _, agent := range env.Data.Agents {
+	for _, agent := range cfg.Agents {
 		if agent.Name != "cli" {
 			continue
 		}
@@ -263,50 +304,39 @@ func (d *Driver) fetchLiveModels(ctx context.Context, site Site, acct *Account) 
 		}
 	}
 	if hasCLI {
-		for i := range env.Data.Models {
-			m := env.Data.Models[i]
-			if strings.HasPrefix(m.ID, "custom:") && !seen[m.ID] {
-				addModel(m.ID, &m)
-			}
-		}
+		appendCustomModels(cfg.Models, addModel)
 	}
-
-	// 企业账号控制台模型列表补充
-	if entID := strings.TrimSpace(acct.EnterpriseID); entID != "" {
-		entCtx, entCancel := context.WithTimeout(ctx, 5*time.Second)
-		entURL := endpoint + "/console/enterprises/" + url.PathEscape(entID) + "/config/models"
-		if entReq, err := http.NewRequestWithContext(entCtx, http.MethodGet, entURL, nil); err == nil {
-			signHeaders(site, acct, entReq.Header)
-			entReq.Header.Set("Accept", "application/json")
-			if entResp, err := d.client.Do(entReq); err == nil {
-				entRaw, _ := io.ReadAll(io.LimitReader(entResp.Body, 2*1024*1024))
-				_ = entResp.Body.Close()
-				var entEnv struct {
-					Code any               `json:"code"`
-					Data []configModelItem `json:"data"`
-				}
-				if entResp.StatusCode >= 200 && entResp.StatusCode < 300 && json.Unmarshal(entRaw, &entEnv) == nil && parseCodeInt(entEnv.Code) == 0 {
-					for i := range entEnv.Data {
-						m := entEnv.Data[i]
-						if strings.HasPrefix(m.ID, "custom:") && !seen[m.ID] {
-							addModel(m.ID, &m)
-						}
-					}
-				}
-			}
-		}
-		entCancel()
-	}
+	appendCustomModels(enterpriseModels, addModel)
 
 	if !hasCLI {
 		base := builtinModelsForSite(site)
 		if len(out) == 0 {
-			return base, nil
+			return base
 		}
 		out = append(base, out...)
 	}
 	disambiguateModelNames(out)
-	return out, nil
+	return out
+}
+
+func appendCustomModels(items []configModelItem, add func(string, *configModelItem)) {
+	for i := range items {
+		if strings.HasPrefix(items[i].ID, "custom:") {
+			add(items[i].ID, &items[i])
+		}
+	}
+}
+
+func (d *Driver) fetchLiveModels(ctx context.Context, site Site, acct *Account) ([]discoveredModel, error) {
+	if acct.Source == "key" && !remoteConfigAllowedForKey(acct.Access) {
+		return builtinModelsForSite(site), nil
+	}
+	cfg, err := d.fetchRemoteConfig(ctx, site, acct)
+	if err != nil {
+		return nil, err
+	}
+	enterpriseModels := d.fetchEnterpriseCustomModels(ctx, site, acct)
+	return assembleLiveModels(site, cfg, enterpriseModels, time.Now()), nil
 }
 
 func builtinModelsForSite(site Site) []discoveredModel {
