@@ -26,17 +26,17 @@ const (
 )
 
 type CatalogModel struct {
-	Name             string             `json:"name"`
-	Status           string             `json:"status"`
-	Lifecycle        string             `json:"lifecycle"`
-	Deprecated       bool               `json:"deprecated"`
-	DeprecatedAt     any                `json:"deprecated_at"`
-	RetirementDate   any                `json:"retirement_date"`
-	Reasoning        bool               `json:"reasoning"`
-	ToolCall         *bool              `json:"tool_call"`
-	Cost             *CatalogCost       `json:"cost"`
+	Name             string              `json:"name"`
+	Status           string              `json:"status"`
+	Lifecycle        string              `json:"lifecycle"`
+	Deprecated       bool                `json:"deprecated"`
+	DeprecatedAt     any                 `json:"deprecated_at"`
+	RetirementDate   any                 `json:"retirement_date"`
+	Reasoning        bool                `json:"reasoning"`
+	ToolCall         *bool               `json:"tool_call"`
+	Cost             *CatalogCost        `json:"cost"`
 	Provider         *CatalogProviderRef `json:"provider"`
-	ReasoningOptions []ReasoningOption  `json:"reasoning_options"`
+	ReasoningOptions []ReasoningOption   `json:"reasoning_options"`
 }
 
 type CatalogCost struct {
@@ -126,16 +126,16 @@ func IsFree(id string, model CatalogModel) bool {
 
 func BootstrapProtocols() map[string]string {
 	return map[string]string{
-		"big-pickle":                 ProtoChat,
-		"deepseek-v4.1-flash-free":   ProtoChat,
-		"flint-40b-free":             ProtoChat,
-		"hy4-flash-free":             ProtoChat,
-		"iceman-free":                ProtoChat,
-		"mimo-v2.6-flash-free":       ProtoChat,
+		"big-pickle":                  ProtoChat,
+		"deepseek-v4.1-flash-free":    ProtoChat,
+		"flint-40b-free":              ProtoChat,
+		"hy4-flash-free":              ProtoChat,
+		"iceman-free":                 ProtoChat,
+		"mimo-v2.6-flash-free":        ProtoChat,
 		"nemotron-3.5-lightning-free": ProtoChat,
-		"nemotron-3.5-super-vl-free": ProtoChat,
-		"seaglass-alpha-free":        ProtoChat,
-		"jev-1.13-free":              ProtoSystemOne,
+		"nemotron-3.5-super-vl-free":  ProtoChat,
+		"seaglass-alpha-free":         ProtoChat,
+		"jev-1.13-free":               ProtoSystemOne,
 	}
 }
 
@@ -161,6 +161,26 @@ func BootstrapProvider() CatalogProvider {
 	}
 }
 
+func resolveModelWireProtocol(id string, raw CatalogModel, hasRaw bool, provider CatalogProvider, protocols map[string]string) string {
+	if proto := protocols[id]; proto != "" {
+		return proto
+	}
+	if hasRaw {
+		npm := provider.NPM
+		if raw.Provider != nil && raw.Provider.NPM != "" {
+			npm = raw.Provider.NPM
+		}
+		return sdkProtocol(npm)
+	}
+	if !strings.HasSuffix(id, "-free") {
+		return ""
+	}
+	if proto := sdkProtocol(provider.NPM); proto != "" {
+		return proto
+	}
+	return ProtoChat
+}
+
 func BuildModels(ids []string, provider CatalogProvider, protocols map[string]string) map[string]DiscoveredModel {
 	out := map[string]DiscoveredModel{}
 	for _, id := range ids {
@@ -169,21 +189,7 @@ func BuildModels(ids []string, provider CatalogProvider, protocols map[string]st
 			continue
 		}
 		raw, hasRaw := provider.Models[id]
-		proto := protocols[id]
-		if proto == "" {
-			if hasRaw {
-				npm := provider.NPM
-				if raw.Provider != nil && raw.Provider.NPM != "" {
-					npm = raw.Provider.NPM
-				}
-				proto = sdkProtocol(npm)
-			} else if strings.HasSuffix(id, "-free") {
-				proto = sdkProtocol(provider.NPM)
-				if proto == "" {
-					proto = ProtoChat
-				}
-			}
-		}
+		proto := resolveModelWireProtocol(id, raw, hasRaw, provider, protocols)
 		if !IsFree(id, raw) {
 			continue
 		}

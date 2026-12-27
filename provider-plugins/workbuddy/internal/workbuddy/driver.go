@@ -19,19 +19,25 @@ import (
 )
 
 type Options struct {
-	ChinaEndpoint        string
-	IntlEndpoint         string
-	HTTPClient           *http.Client
-	AllowInsecureAuthURL bool
+	ChinaEndpoint           string
+	IntlEndpoint            string
+	HTTPClient              *http.Client
+	AllowInsecureAuthURL    bool
+	ControlAPITimeout       time.Duration
+	ModelConfigTimeout      time.Duration
+	EnterpriseModelsTimeout time.Duration
 }
 
 type Driver struct {
-	china                Site
-	intl                 Site
-	client               *http.Client
-	allowInsecureAuthURL bool
-	salt                 string
-	extras               *extraStore
+	china                   Site
+	intl                    Site
+	client                  *http.Client
+	allowInsecureAuthURL    bool
+	controlAPITimeout       time.Duration
+	modelConfigTimeout      time.Duration
+	enterpriseModelsTimeout time.Duration
+	salt                    string
+	extras                  *extraStore
 
 	authMu      sync.Mutex
 	pendingAuth map[string]*pendingAuthSession
@@ -62,17 +68,32 @@ func NewDriver(opts Options) *Driver {
 	if client == nil {
 		client = &http.Client{}
 	}
+	controlAPITimeout := opts.ControlAPITimeout
+	if controlAPITimeout <= 0 {
+		controlAPITimeout = defaultControlAPITimeout
+	}
+	modelConfigTimeout := opts.ModelConfigTimeout
+	if modelConfigTimeout <= 0 {
+		modelConfigTimeout = defaultModelConfigTimeout
+	}
+	enterpriseModelsTimeout := opts.EnterpriseModelsTimeout
+	if enterpriseModelsTimeout <= 0 {
+		enterpriseModelsTimeout = defaultEnterpriseModelsTimeout
+	}
 	return &Driver{
-		china:                china,
-		intl:                 intl,
-		client:               client,
-		allowInsecureAuthURL: opts.AllowInsecureAuthURL,
-		salt:                 randomHex16(),
-		extras:               newExtraStore(),
-		pendingAuth:          map[string]*pendingAuthSession{},
-		aheadRetry:           map[string]aheadBackoff{},
-		instanceLocks:        map[string]*sync.Mutex{},
-		modelCache:           map[string]cachedModels{},
+		china:                   china,
+		intl:                    intl,
+		client:                  client,
+		allowInsecureAuthURL:    opts.AllowInsecureAuthURL,
+		controlAPITimeout:       controlAPITimeout,
+		modelConfigTimeout:      modelConfigTimeout,
+		enterpriseModelsTimeout: enterpriseModelsTimeout,
+		salt:                    randomHex16(),
+		extras:                  newExtraStore(),
+		pendingAuth:             map[string]*pendingAuthSession{},
+		aheadRetry:              map[string]aheadBackoff{},
+		instanceLocks:           map[string]*sync.Mutex{},
+		modelCache:              map[string]cachedModels{},
 	}
 }
 
@@ -98,21 +119,25 @@ func instanceBool(cfg map[string]any, key string, fallback bool) bool {
 
 // ---- Auth ----
 
+func (d *Driver) startBrowserAuthOutcome(ctx context.Context, site Site, inst protocol.InstanceContext) protocol.AuthResult {
+	sess, err := d.startBrowserSignIn(ctx, site, inst.InstanceID, inst.InstanceDataDir)
+	if err != nil {
+		return protocol.AuthResult{Status: "failed", MethodID: "browser", Message: err.Error()}
+	}
+	return protocol.AuthResult{
+		Status:          "pending",
+		AuthSessionID:   sess.ID,
+		MethodID:        "browser",
+		VerificationURL: sess.VerificationURL,
+		Instructions:    fmt.Sprintf("请在浏览器中登录 %s（支持个人号与企业/教育版账号），登录完成后将自动同步。", site.Name),
+	}
+}
+
 func (d *Driver) AuthStart(ctx context.Context, inst protocol.InstanceContext, methodID string, input map[string]any) (protocol.AuthResult, error) {
 	site := d.siteForInstance(inst)
 	switch strings.TrimSpace(methodID) {
 	case "browser", "":
-		sess, err := d.startBrowserSignIn(ctx, site, inst.InstanceID, inst.InstanceDataDir)
-		if err != nil {
-			return protocol.AuthResult{Status: "failed", MethodID: "browser", Message: err.Error()}, nil
-		}
-		return protocol.AuthResult{
-			Status:          "pending",
-			AuthSessionID:   sess.ID,
-			MethodID:        "browser",
-			VerificationURL: sess.VerificationURL,
-			Instructions:    fmt.Sprintf("请在浏览器中登录 %s（支持个人号与企业/教育版账号），登录完成后将自动同步。", site.Name),
-		}, nil
+		return d.startBrowserAuthOutcome(ctx, site, inst), nil
 	case "api_key":
 		key := strings.TrimSpace(strOf(input["apiKey"]))
 		if key == "" {
@@ -143,6 +168,35 @@ func (d *Driver) AuthStart(ctx context.Context, inst protocol.InstanceContext, m
 	}
 }
 
+func (d *Driver) pollPendingToken(ctx context.Context, sess *pendingAuthSession, authSessionID, queryState string) (*Account, *protocol.AuthResult) {
+	if sess.TokenAccount != nil {
+		return sess.TokenAccount, nil
+	}
+	data, err := d.callAPI(ctx, sess.Site.Endpoint, sess.Site, http.MethodGet, "/v2/plugin/auth/token?state="+queryState, nil, nil)
+	if err != nil {
+		var wbe *wbError
+		if errors.As(err, &wbe) && (wbe.Code == 11217 || wbe.Status == http.StatusRequestTimeout || wbe.Status == http.StatusTooManyRequests) {
+			return nil, &protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}
+		}
+		d.authMu.Lock()
+		delete(d.pendingAuth, authSessionID)
+		d.authMu.Unlock()
+		return nil, &protocol.AuthResult{Status: "failed", AuthSessionID: authSessionID, MethodID: "browser", Message: err.Error()}
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
+		return nil, &protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}
+	}
+	merged, err := mergeTokenPayload(&Account{Source: "browser", Edition: sess.Site.Edition}, data, time.Now())
+	if err != nil {
+		return nil, &protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}
+	}
+	d.authMu.Lock()
+	sess.TokenAccount = merged
+	d.authMu.Unlock()
+	return merged, nil
+}
+
 func (d *Driver) AuthPoll(ctx context.Context, inst protocol.InstanceContext, authSessionID string) (protocol.AuthResult, error) {
 	d.authMu.Lock()
 	sess := d.pendingAuth[authSessionID]
@@ -158,31 +212,9 @@ func (d *Driver) AuthPoll(ctx context.Context, inst protocol.InstanceContext, au
 	}
 
 	q := url.QueryEscape(sess.State)
-	acct := sess.TokenAccount
-	if acct == nil {
-		data, err := d.callAPI(ctx, sess.Site.Endpoint, sess.Site, http.MethodGet, "/v2/plugin/auth/token?state="+q, nil, nil)
-		if err != nil {
-			var wbe *wbError
-			if errors.As(err, &wbe) && (wbe.Code == 11217 || wbe.Status == http.StatusRequestTimeout || wbe.Status == http.StatusTooManyRequests) {
-				return protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}, nil
-			}
-			d.authMu.Lock()
-			delete(d.pendingAuth, authSessionID)
-			d.authMu.Unlock()
-			return protocol.AuthResult{Status: "failed", AuthSessionID: authSessionID, MethodID: "browser", Message: err.Error()}, nil
-		}
-		trimmed := strings.TrimSpace(string(data))
-		if trimmed == "" || trimmed == "{}" || trimmed == "null" {
-			return protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}, nil
-		}
-		merged, err := mergeTokenPayload(&Account{Source: "browser", Edition: sess.Site.Edition}, data, time.Now())
-		if err != nil {
-			return protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}, nil
-		}
-		acct = merged
-		d.authMu.Lock()
-		sess.TokenAccount = acct
-		d.authMu.Unlock()
+	acct, early := d.pollPendingToken(ctx, sess, authSessionID, q)
+	if early != nil {
+		return *early, nil
 	}
 
 	whoRaw, err := d.callAPI(ctx, sess.Site.Endpoint, sess.Site, http.MethodGet, "/v2/plugin/login/account?state="+q, map[string]string{
@@ -321,6 +353,221 @@ func (d *Driver) ListModels(ctx context.Context, inst protocol.InstanceContext) 
 
 // ---- Request Execution ----
 
+func jsonErrorHTTPResponse(status int, message, code string) *protocol.HTTPResponse {
+	payload, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"message": message,
+			"type":    "invalid_request_error",
+			"code":    code,
+		},
+	})
+	return &protocol.HTTPResponse{
+		StatusCode: status,
+		Headers:    map[string][]string{"Content-Type": {"application/json"}},
+		Body:       payload,
+	}
+}
+
+func (d *Driver) resolveModelAllowance(ctx context.Context, site Site, acct *Account, inst protocol.InstanceContext, modelID string, native, freeOnly bool) (string, *protocol.HTTPResponse) {
+	if !freeOnly && native {
+		return "", nil
+	}
+	liveList, err := d.cachedOrLiveModels(ctx, site, acct, inst, false)
+	if err != nil {
+		if freeOnly {
+			return "", jsonErrorHTTPResponse(
+				http.StatusServiceUnavailable,
+				fmt.Sprintf("%s 无法读取免费模型清单（%s），开启「仅使用免费模型」时拒绝发送", site.Name, err.Error()),
+				"free_only_unknown",
+			)
+		}
+		return "", nil
+	}
+	if freeOnly && !isModelAllowedFree(liveList, modelID) {
+		return "", jsonErrorHTTPResponse(
+			http.StatusNotFound,
+			fmt.Sprintf("模型 %s 非免费模型，当前已开启「仅使用免费模型」开关", modelID),
+			"model_not_found",
+		)
+	}
+	for _, m := range liveList {
+		if m.ID == modelID {
+			return m.DefaultEffort, nil
+		}
+	}
+	return "", nil
+}
+
+func isModelAllowedFree(list []discoveredModel, modelID string) bool {
+	for _, m := range list {
+		if m.ID == modelID && m.Free {
+			return true
+		}
+	}
+	return false
+}
+
+type upstreamSender struct {
+	driver  *Driver
+	site    Site
+	acct    *Account
+	req     protocol.HTTPRequest
+	modelID string
+	convKey string
+	turnKey string
+	native  bool
+	renewed bool
+}
+
+func (s *upstreamSender) buildRequest(ctx context.Context, payloadObj map[string]any) (*http.Request, error) {
+	rawBytes, err := json.Marshal(payloadObj)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := s.site.EndpointFor(s.acct)
+	targetURL := endpoint + "/v2/chat/completions"
+	if s.native {
+		targetURL = endpoint + "/v1/messages"
+	}
+	useGzip := !s.native
+	wireBody, err := encodeUpstreamWireBody(rawBytes, useGzip)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, wireBody)
+	if err != nil {
+		return nil, err
+	}
+	for k, v := range s.req.Headers {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "X-Api-Key") || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Host") {
+			continue
+		}
+		httpReq.Header.Set(k, v)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if useGzip {
+		httpReq.Header.Set("Content-Encoding", "gzip")
+	}
+	signHeaders(s.site, s.acct, httpReq.Header)
+	applyChatHeaders(s.site, httpReq.Header, s.modelID)
+	msgID := randomHex16()
+	httpReq.Header.Set("X-Conversation-Message-ID", msgID)
+	httpReq.Header.Set("X-Request-ID", msgID)
+	whoScope := s.acct.UID + "|" + s.acct.EnterpriseID
+	if s.turnKey != "" {
+		httpReq.Header.Set("X-Conversation-Request-ID", deriveID(s.driver.salt, "turn", whoScope+"|"+s.turnKey))
+	} else {
+		httpReq.Header.Set("X-Conversation-Request-ID", randomHex16())
+	}
+	if s.convKey != "" {
+		httpReq.Header.Set("X-Conversation-ID", deriveID(s.driver.salt, "conv", whoScope+"|"+s.convKey))
+	}
+	return httpReq, nil
+}
+
+func encodeUpstreamWireBody(rawBytes []byte, useGzip bool) (io.Reader, error) {
+	if !useGzip {
+		return bytes.NewReader(rawBytes), nil
+	}
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(rawBytes); err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return bytes.NewReader(gzBuf.Bytes()), nil
+}
+
+func (s *upstreamSender) sendOnce(ctx context.Context, payloadObj map[string]any) (*http.Response, error) {
+	httpReq, err := s.buildRequest(ctx, payloadObj)
+	if err != nil {
+		return nil, err
+	}
+	return s.driver.client.Do(httpReq)
+}
+
+func (s *upstreamSender) sendWithAuthRetry(ctx context.Context, payloadObj map[string]any) (*http.Response, error) {
+	resp, err := s.sendOnce(ctx, payloadObj)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusUnauthorized || s.renewed || s.acct.Source == "key" || !isInvalidTokenResponse(resp) {
+		return resp, nil
+	}
+	_ = resp.Body.Close()
+	s.renewed = true
+	nextAcct, rErr := s.driver.ensureFreshAccount(ctx, s.site, s.req.Instance.InstanceDataDir, true)
+	if rErr != nil {
+		return nil, rErr
+	}
+	s.acct = nextAcct
+	return s.sendOnce(ctx, payloadObj)
+}
+
+func (s *upstreamSender) retryOnAnthropicSignature(ctx context.Context, resp *http.Response, bodyObj map[string]any) (*http.Response, error) {
+	if !s.native || resp.StatusCode < 400 {
+		return resp, nil
+	}
+	errText, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	_ = resp.Body.Close()
+	if badSignatureRe.Match(errText) && stripAllThinking(bodyObj) {
+		return s.sendWithAuthRetry(ctx, bodyObj)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(errText))
+	return resp, nil
+}
+
+func (s *upstreamSender) retryOnChatBadRequest(ctx context.Context, resp *http.Response, bodyObj map[string]any) (*http.Response, error) {
+	if s.native || resp.StatusCode != http.StatusBadRequest {
+		return resp, nil
+	}
+	errText, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	_ = resp.Body.Close()
+	if channelRefusedRe.Match(errText) {
+		nextResp, nextErrText, done, err := s.retryChannelRefused(ctx, bodyObj, errText)
+		if err != nil {
+			return nil, err
+		}
+		if done {
+			return nextResp, nil
+		}
+		errText = nextErrText
+	}
+	if afterToolsRefused.Match(errText) && insertReplyAfterTools(bodyObj) {
+		return s.sendWithAuthRetry(ctx, bodyObj)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(errText))
+	return resp, nil
+}
+
+func (s *upstreamSender) retryChannelRefused(ctx context.Context, bodyObj map[string]any, errText []byte) (*http.Response, []byte, bool, error) {
+	if commaPauseBody(bodyObj) {
+		nextResp, err := s.sendWithAuthRetry(ctx, bodyObj)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if nextResp.StatusCode != http.StatusBadRequest {
+			return nextResp, nil, true, nil
+		}
+		errText, _ = io.ReadAll(io.LimitReader(nextResp.Body, 2*1024*1024))
+		_ = nextResp.Body.Close()
+	}
+	if channelRefusedRe.Match(errText) && moveSystemToUser(bodyObj) {
+		nextResp, err := s.sendWithAuthRetry(ctx, bodyObj)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if nextResp.StatusCode != http.StatusBadRequest {
+			return nextResp, nil, true, nil
+		}
+		errText, _ = io.ReadAll(io.LimitReader(nextResp.Body, 2*1024*1024))
+		_ = nextResp.Body.Close()
+	}
+	return nil, errText, false, nil
+}
+
 func (d *Driver) executeUpstream(ctx context.Context, req protocol.HTTPRequest) (*http.Response, bool, *extraTap, *protocol.HTTPResponse, error) {
 	site := d.siteForInstance(req.Instance)
 	freeOnly := instanceBool(req.Instance.InstanceConfig, "freeOnly", false)
@@ -338,59 +585,11 @@ func (d *Driver) executeUpstream(ctx context.Context, req protocol.HTTPRequest) 
 		return nil, false, nil, nil, fmt.Errorf("invalid JSON request body: %w", err)
 	}
 	modelID := firstNonEmpty(strOf(bodyObj["model"]), req.ModelID)
-
 	native := req.Protocol == "anthropic_latest" || req.Protocol == "anthropic_legacy" || strings.HasSuffix(strings.TrimSpace(req.Path), "/messages")
 
-	var liveList []discoveredModel
-	if freeOnly || !native {
-		if list, lErr := d.cachedOrLiveModels(ctx, site, acct, req.Instance, false); lErr == nil {
-			liveList = list
-		} else if freeOnly {
-			payload, _ := json.Marshal(map[string]any{
-				"error": map[string]any{
-					"message": fmt.Sprintf("%s 无法读取免费模型清单（%s），开启「仅使用免费模型」时拒绝发送", site.Name, lErr.Error()),
-					"type":    "invalid_request_error",
-					"code":    "free_only_unknown",
-				},
-			})
-			return nil, native, nil, &protocol.HTTPResponse{
-				StatusCode: http.StatusServiceUnavailable,
-				Headers:    map[string][]string{"Content-Type": {"application/json"}},
-				Body:       payload,
-			}, nil
-		}
-	}
-
-	if freeOnly {
-		allowed := false
-		for _, m := range liveList {
-			if m.ID == modelID && m.Free {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			payload, _ := json.Marshal(map[string]any{
-				"error": map[string]any{
-					"message": fmt.Sprintf("模型 %s 非免费模型，当前已开启「仅使用免费模型」开关", modelID),
-					"type":    "invalid_request_error",
-					"code":    "model_not_found",
-				},
-			})
-			return nil, native, nil, &protocol.HTTPResponse{
-				StatusCode: http.StatusNotFound,
-				Headers:    map[string][]string{"Content-Type": {"application/json"}},
-				Body:       payload,
-			}, nil
-		}
-	}
-
-	defaultEffort := ""
-	for _, m := range liveList {
-		if m.ID == modelID {
-			defaultEffort = m.DefaultEffort
-			break
-		}
+	defaultEffort, directResp := d.resolveModelAllowance(ctx, site, acct, req.Instance, modelID, native, freeOnly)
+	if directResp != nil {
+		return nil, native, nil, directResp, nil
 	}
 
 	extraScope := ""
@@ -406,141 +605,27 @@ func (d *Driver) executeUpstream(ctx context.Context, req protocol.HTTPRequest) 
 		}
 	}
 
-	sendOnce := func(payloadObj map[string]any, currentAcct *Account) (*http.Response, error) {
-		rawBytes, err := json.Marshal(payloadObj)
-		if err != nil {
-			return nil, err
-		}
-		endpoint := site.EndpointFor(currentAcct)
-		targetURL := endpoint + "/v2/chat/completions"
-		if native {
-			targetURL = endpoint + "/v1/messages"
-		}
-		var wireBody io.Reader
-		useGzip := !native
-		if useGzip {
-			var gzBuf bytes.Buffer
-			gz := gzip.NewWriter(&gzBuf)
-			if _, err := gz.Write(rawBytes); err != nil {
-				return nil, err
-			}
-			if err := gz.Close(); err != nil {
-				return nil, err
-			}
-			wireBody = bytes.NewReader(gzBuf.Bytes())
-		} else {
-			wireBody = bytes.NewReader(rawBytes)
-		}
-		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, wireBody)
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range req.Headers {
-			if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "X-Api-Key") || strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Host") {
-				continue
-			}
-			httpReq.Header.Set(k, v)
-		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		if useGzip {
-			httpReq.Header.Set("Content-Encoding", "gzip")
-		}
-		signHeaders(site, currentAcct, httpReq.Header)
-		applyChatHeaders(site, httpReq.Header, modelID)
-		msgID := randomHex16()
-		httpReq.Header.Set("X-Conversation-Message-ID", msgID)
-		httpReq.Header.Set("X-Request-ID", msgID)
-		whoScope := currentAcct.UID + "|" + currentAcct.EnterpriseID
-		if turnKey != "" {
-			httpReq.Header.Set("X-Conversation-Request-ID", deriveID(d.salt, "turn", whoScope+"|"+turnKey))
-		} else {
-			httpReq.Header.Set("X-Conversation-Request-ID", randomHex16())
-		}
-		if convKey != "" {
-			httpReq.Header.Set("X-Conversation-ID", deriveID(d.salt, "conv", whoScope+"|"+convKey))
-		}
-		return d.client.Do(httpReq)
+	sender := &upstreamSender{
+		driver:  d,
+		site:    site,
+		acct:    acct,
+		req:     req,
+		modelID: modelID,
+		convKey: convKey,
+		turnKey: turnKey,
+		native:  native,
 	}
-
-	renewed := false
-	sendWithAuthRetry := func(payloadObj map[string]any) (*http.Response, error) {
-		resp, err := sendOnce(payloadObj, acct)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode != http.StatusUnauthorized || renewed || acct.Source == "key" || !isInvalidTokenResponse(resp) {
-			return resp, nil
-		}
-		_ = resp.Body.Close()
-		renewed = true
-		nextAcct, rErr := d.ensureFreshAccount(ctx, site, req.Instance.InstanceDataDir, true)
-		if rErr != nil {
-			return nil, rErr
-		}
-		acct = nextAcct
-		return sendOnce(payloadObj, acct)
-	}
-
-	resp, err := sendWithAuthRetry(bodyObj)
+	resp, err := sender.sendWithAuthRetry(ctx, bodyObj)
 	if err != nil {
 		return nil, native, nil, nil, err
 	}
-
-	// Anthropic Messages 11159 签名错误兜底重试一次（移除签名 thinking 块）
-	if native && resp.StatusCode >= 400 {
-		errText, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-		_ = resp.Body.Close()
-		if badSignatureRe.Match(errText) && stripAllThinking(bodyObj) {
-			resp, err = sendWithAuthRetry(bodyObj)
-			if err != nil {
-				return nil, native, nil, nil, err
-			}
-		} else {
-			resp.Body = io.NopCloser(bytes.NewReader(errText))
-		}
+	resp, err = sender.retryOnAnthropicSignature(ctx, resp, bodyObj)
+	if err != nil {
+		return nil, native, nil, nil, err
 	}
-
-	// Chat Completions 400 自适应重试（11128 渠道校验 / 11153 工具后用户消息）
-	if !native && resp.StatusCode == http.StatusBadRequest {
-		errText, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-		_ = resp.Body.Close()
-		retried := false
-		if channelRefusedRe.Match(errText) {
-			if commaPauseBody(bodyObj) {
-				resp, err = sendWithAuthRetry(bodyObj)
-				if err != nil {
-					return nil, native, nil, nil, err
-				}
-				retried = true
-				if resp.StatusCode == http.StatusBadRequest {
-					errText, _ = io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-					_ = resp.Body.Close()
-					retried = false
-				}
-			}
-			if !retried && channelRefusedRe.Match(errText) && moveSystemToUser(bodyObj) {
-				resp, err = sendWithAuthRetry(bodyObj)
-				if err != nil {
-					return nil, native, nil, nil, err
-				}
-				retried = true
-				if resp.StatusCode == http.StatusBadRequest {
-					errText, _ = io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
-					_ = resp.Body.Close()
-					retried = false
-				}
-			}
-		}
-		if !retried && afterToolsRefused.Match(errText) && insertReplyAfterTools(bodyObj) {
-			resp, err = sendWithAuthRetry(bodyObj)
-			if err != nil {
-				return nil, native, nil, nil, err
-			}
-			retried = true
-		}
-		if !retried {
-			resp.Body = io.NopCloser(bytes.NewReader(errText))
-		}
+	resp, err = sender.retryOnChatBadRequest(ctx, resp, bodyObj)
+	if err != nil {
+		return nil, native, nil, nil, err
 	}
 
 	var tap *extraTap

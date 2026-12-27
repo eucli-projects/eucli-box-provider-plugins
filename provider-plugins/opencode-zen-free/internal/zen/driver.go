@@ -17,25 +17,31 @@ import (
 )
 
 const (
-	relistAfter = 60 * time.Second
-	limitNote   = " (OpenCode Zen's free tier gives requests it doesn't take for OpenCode's own a small allowance a day, then this 429 until 00:00 UTC.)"
+	relistAfter                = 60 * time.Second
+	defaultDiscoveryTimeout    = 15 * time.Second
+	defaultVersionProbeTimeout = 3 * time.Second
+	limitNote                  = " (OpenCode Zen's free tier gives requests it doesn't take for OpenCode's own a small allowance a day, then this 429 until 00:00 UTC.)"
 )
 
 type Options struct {
-	BaseURL    string
-	CatalogURL string
-	DocsURL    string
-	VersionURL string
-	HTTPClient *http.Client
+	BaseURL             string
+	CatalogURL          string
+	DocsURL             string
+	VersionURL          string
+	HTTPClient          *http.Client
+	DiscoveryTimeout    time.Duration
+	VersionProbeTimeout time.Duration
 }
 
 type Driver struct {
-	baseURL    string
-	catalogURL string
-	docsURL    string
-	versionURL string
-	client     *http.Client
-	identity   *identityTracker
+	baseURL             string
+	catalogURL          string
+	docsURL             string
+	versionURL          string
+	client              *http.Client
+	discoveryTimeout    time.Duration
+	versionProbeTimeout time.Duration
+	identity            *identityTracker
 
 	mu        sync.Mutex
 	known     map[string]DiscoveredModel
@@ -68,6 +74,14 @@ func NewDriver(opts Options) *Driver {
 	if client == nil {
 		client = &http.Client{}
 	}
+	discoveryTimeout := opts.DiscoveryTimeout
+	if discoveryTimeout <= 0 {
+		discoveryTimeout = defaultDiscoveryTimeout
+	}
+	versionProbeTimeout := opts.VersionProbeTimeout
+	if versionProbeTimeout <= 0 {
+		versionProbeTimeout = defaultVersionProbeTimeout
+	}
 	meta := BootstrapProvider()
 	protos := BootstrapProtocols()
 	ids := make([]string, 0, len(meta.Models))
@@ -75,16 +89,18 @@ func NewDriver(opts Options) *Driver {
 		ids = append(ids, id)
 	}
 	return &Driver{
-		baseURL:    base,
-		catalogURL: catalog,
-		docsURL:    docs,
-		versionURL: versionURL,
-		client:     client,
-		identity:   newIdentityTracker(),
-		known:      BuildModels(ids, meta, protos),
-		metadata:   meta,
-		protocols:  protos,
-		version:    DefaultOpenCodeV,
+		baseURL:             base,
+		catalogURL:          catalog,
+		docsURL:             docs,
+		versionURL:          versionURL,
+		client:              client,
+		discoveryTimeout:    discoveryTimeout,
+		versionProbeTimeout: versionProbeTimeout,
+		identity:            newIdentityTracker(),
+		known:               BuildModels(ids, meta, protos),
+		metadata:            meta,
+		protocols:           protos,
+		version:             DefaultOpenCodeV,
 	}
 }
 
@@ -115,7 +131,7 @@ func (d *Driver) currentVersion(ctx context.Context) string {
 	if !stale {
 		return ver
 	}
-	found := fetchLatestVersion(ctx, d.client, url, ver)
+	found := fetchLatestVersion(ctx, d.client, url, ver, d.versionProbeTimeout)
 	d.mu.Lock()
 	if found != "" {
 		d.version = found
@@ -124,6 +140,91 @@ func (d *Driver) currentVersion(ctx context.Context) string {
 	ver = d.version
 	d.mu.Unlock()
 	return ver
+}
+
+func (d *Driver) fetchModelListing(ctx context.Context, ver string) ([]string, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, d.discoveryTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, d.baseURL+"/models", nil)
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Authorization", "Bearer public")
+	req.Header.Set("User-Agent", UserAgent(ver))
+	req.Header.Set("x-opencode-client", "cli")
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, false
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, false
+	}
+	ids := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		if id := strings.TrimSpace(item.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, true
+}
+
+func (d *Driver) fetchCatalogProvider(ctx context.Context) (CatalogProvider, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, d.discoveryTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, d.catalogURL, nil)
+	if err != nil {
+		return CatalogProvider{}, false
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return CatalogProvider{}, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return CatalogProvider{}, false
+	}
+	var payload struct {
+		OpenCode *CatalogProvider `json:"opencode"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.OpenCode == nil || len(payload.OpenCode.Models) == 0 {
+		return CatalogProvider{}, false
+	}
+	return *payload.OpenCode, true
+}
+
+func (d *Driver) fetchDocsProtocols(ctx context.Context) (map[string]string, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, d.discoveryTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, d.docsURL, nil)
+	if err != nil {
+		return nil, false
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, false
+	}
+	parsed := ParseProtocolDocs(string(raw))
+	if len(parsed) == 0 {
+		return nil, false
+	}
+	return parsed, true
 }
 
 func (d *Driver) discover(ctx context.Context) map[string]DiscoveredModel {
@@ -141,96 +242,31 @@ func (d *Driver) discover(ctx context.Context) map[string]DiscoveredModel {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, d.baseURL+"/models", nil)
-		if err != nil {
-			return
-		}
-		req.Header.Set("Authorization", "Bearer public")
-		req.Header.Set("User-Agent", UserAgent(ver))
-		req.Header.Set("x-opencode-client", "cli")
-		resp, err := d.client.Do(req)
-		if err != nil {
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return
-		}
-		var payload struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-			return
-		}
-		for _, item := range payload.Data {
-			if strings.TrimSpace(item.ID) != "" {
-				listingIDs = append(listingIDs, strings.TrimSpace(item.ID))
-			}
-		}
-		listingOK = true
+		listingIDs, listingOK = d.fetchModelListing(ctx, ver)
 	}()
-
 	go func() {
 		defer wg.Done()
-		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, d.catalogURL, nil)
-		if err != nil {
-			return
-		}
-		resp, err := d.client.Do(req)
-		if err != nil {
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return
-		}
-		var payload struct {
-			OpenCode *CatalogProvider `json:"opencode"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.OpenCode == nil || len(payload.OpenCode.Models) == 0 {
-			return
-		}
-		catalogProv = *payload.OpenCode
-		catalogOK = true
+		catalogProv, catalogOK = d.fetchCatalogProvider(ctx)
 	}()
-
 	go func() {
 		defer wg.Done()
-		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, d.docsURL, nil)
-		if err != nil {
-			return
-		}
-		resp, err := d.client.Do(req)
-		if err != nil {
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return
-		}
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-		if err != nil {
-			return
-		}
-		parsed := ParseProtocolDocs(string(raw))
-		if len(parsed) > 0 {
-			docsProtocols = parsed
-			docsOK = true
-		}
+		docsProtocols, docsOK = d.fetchDocsProtocols(ctx)
 	}()
-
 	wg.Wait()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.mergeDiscoveredLocked(listingIDs, listingOK, catalogProv, catalogOK, docsProtocols, docsOK)
+}
+
+func (d *Driver) mergeDiscoveredLocked(
+	listingIDs []string,
+	listingOK bool,
+	catalogProv CatalogProvider,
+	catalogOK bool,
+	docsProtocols map[string]string,
+	docsOK bool,
+) map[string]DiscoveredModel {
 	if catalogOK {
 		d.metadata = catalogProv
 	}
@@ -243,31 +279,40 @@ func (d *Driver) discover(ctx context.Context) map[string]DiscoveredModel {
 	}
 	if !listingOK {
 		if catalogOK {
-			for id := range d.known {
-				if raw, exists := d.metadata.Models[id]; exists && IsRetired(raw) {
-					delete(d.known, id)
-				}
-			}
+			d.pruneRetiredKnownLocked()
 		}
 		return copyModels(d.known)
 	}
 	discovered := BuildModels(listingIDs, d.metadata, d.protocols)
 	if !catalogOK || !docsOK {
-		for _, id := range listingIDs {
-			_, inDisc := discovered[id]
-			_, inMeta := d.metadata.Models[id]
-			_, inProto := d.protocols[id]
-			if !inDisc && !inMeta && !inProto {
-				if prev, ok := d.known[id]; ok {
-					discovered[id] = prev
-				}
-			}
-		}
+		d.preserveKnownFallbackLocked(listingIDs, discovered)
 	}
 	d.known = discovered
 	d.listed = true
 	d.listedAt = time.Now()
 	return copyModels(d.known)
+}
+
+func (d *Driver) pruneRetiredKnownLocked() {
+	for id := range d.known {
+		if raw, exists := d.metadata.Models[id]; exists && IsRetired(raw) {
+			delete(d.known, id)
+		}
+	}
+}
+
+func (d *Driver) preserveKnownFallbackLocked(listingIDs []string, discovered map[string]DiscoveredModel) {
+	for _, id := range listingIDs {
+		_, inDisc := discovered[id]
+		_, inMeta := d.metadata.Models[id]
+		_, inProto := d.protocols[id]
+		if inDisc || inMeta || inProto {
+			continue
+		}
+		if prev, ok := d.known[id]; ok {
+			discovered[id] = prev
+		}
+	}
 }
 
 func copyModels(src map[string]DiscoveredModel) map[string]DiscoveredModel {

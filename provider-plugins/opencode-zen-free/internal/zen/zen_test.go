@@ -31,8 +31,7 @@ func (c *captureStreamWriter) SendChunk(data []byte) error {
 }
 
 func TestListModelsFiltersRetiredAndSystemOne(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
 			if r.Header.Get("Authorization") != "Bearer public" {

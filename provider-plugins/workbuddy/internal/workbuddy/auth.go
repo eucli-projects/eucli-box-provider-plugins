@@ -19,14 +19,17 @@ import (
 )
 
 const (
-	authFileName     = "auth.json"
-	earlyRefreshWin  = 60 * time.Second
-	aheadRefreshWin  = 10 * 24 * time.Hour
-	longTokenLife    = 20 * 24 * time.Hour
-	agedRefreshWin   = 24 * time.Hour
-	signInTTL        = 5 * time.Minute
-	aheadRetryBase   = 60 * time.Second
-	aheadRetryMax    = 30 * time.Minute
+	authFileName                   = "auth.json"
+	earlyRefreshWin                = 60 * time.Second
+	aheadRefreshWin                = 10 * 24 * time.Hour
+	longTokenLife                  = 20 * 24 * time.Hour
+	agedRefreshWin                 = 24 * time.Hour
+	signInTTL                      = 5 * time.Minute
+	aheadRetryBase                 = 60 * time.Second
+	aheadRetryMax                  = 30 * time.Minute
+	defaultControlAPITimeout       = 25 * time.Second
+	defaultModelConfigTimeout      = 15 * time.Second
+	defaultEnterpriseModelsTimeout = 5 * time.Second
 )
 
 type Account struct {
@@ -83,7 +86,7 @@ func (d *Driver) callAPI(ctx context.Context, endpoint string, site Site, method
 		}
 		bodyReader = bytes.NewReader(raw)
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, d.controlAPITimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, method, strings.TrimRight(endpoint, "/")+path, bodyReader)
 	if err != nil {
@@ -105,11 +108,13 @@ func (d *Driver) callAPI(ctx context.Context, endpoint string, site Site, method
 		return nil, err
 	}
 	var env struct {
-		Code    any             `json:"code"`
-		Msg     string          `json:"msg"`
-		Message string          `json:"message"`
-		Error   *struct{ Message string `json:"message"` } `json:"error"`
-		Data    json.RawMessage `json:"data"`
+		Code    any    `json:"code"`
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+		Error   *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Data json.RawMessage `json:"data"`
 	}
 	_ = json.Unmarshal(rawText, &env)
 	code := parseCodeInt(env.Code)

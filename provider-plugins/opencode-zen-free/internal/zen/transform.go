@@ -34,8 +34,8 @@ var refusedWithParams = []struct {
 }
 
 var refusedDescriptions = map[string]string{
-	"Edit an existing UTF-8 text file by replacing literal text.": "Replace an exact piece of text in a UTF-8 file that already exists.",
-	"Read a UTF-8 text file and return line-numbered content.":    "Read a UTF-8 text file. Each line comes back with its number.",
+	"Edit an existing UTF-8 text file by replacing literal text.":                                                                                 "Replace an exact piece of text in a UTF-8 file that already exists.",
+	"Read a UTF-8 text file and return line-numbered content.":                                                                                    "Read a UTF-8 text file. Each line comes back with its number.",
 	"Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog.": "Open a skill's whole instructions. Use it first when a task names a skill from the session's skill catalog, or plainly fits one.",
 }
 
@@ -53,222 +53,261 @@ func Spaced(text string) string {
 	return strings.ReplaceAll(text, " ", "\u00a0")
 }
 
-func NormalizeTools(body map[string]any, wireProtocol string) (ToolPolicy, error) {
-	policy := ToolPolicy{
-		Declared: map[string]struct{}{},
-		Renamed:  map[string]string{},
-	}
-	var tools []any
-	if raw, exists := body["tools"]; exists && raw != nil {
-		arr, ok := raw.([]any)
-		if !ok {
-			return policy, fmt.Errorf("tools must be an array")
-		}
-		tools = arr
-	} else {
-		tools = []any{}
-	}
+type toolNormalizer struct {
+	wireProtocol string
+	policy       ToolPolicy
+	taken        map[string]struct{}
+	served       map[string]string // agentName -> wireName
+}
 
-	nameOf := func(tool any) string {
-		m, ok := tool.(map[string]any)
-		if !ok {
-			return ""
-		}
-		if wireProtocol == ProtoChat {
-			if fn, ok := m["function"].(map[string]any); ok {
-				if n, ok := fn["name"].(string); ok {
-					return n
-				}
-			}
-			return ""
-		}
-		if n, ok := m["name"].(string); ok {
-			return n
-		}
+func newToolNormalizer(wireProtocol string) *toolNormalizer {
+	return &toolNormalizer{
+		wireProtocol: wireProtocol,
+		policy: ToolPolicy{
+			Declared: map[string]struct{}{},
+			Renamed:  map[string]string{},
+		},
+		taken:  map[string]struct{}{},
+		served: map[string]string{},
+	}
+}
+
+func extractToolName(tool any, wireProtocol string) string {
+	m, ok := tool.(map[string]any)
+	if !ok {
 		return ""
 	}
-
-	taken := map[string]struct{}{}
-	for _, t := range tools {
-		if n := nameOf(t); n != "" {
-			policy.Declared[n] = struct{}{}
-			taken[n] = struct{}{}
-		}
-	}
-	var functions []any
 	if wireProtocol == ProtoChat {
-		if fns, ok := body["functions"].([]any); ok {
-			functions = fns
-			for _, f := range fns {
-				if fm, ok := f.(map[string]any); ok {
-					if n, ok := fm["name"].(string); ok && n != "" {
-						policy.Declared[n] = struct{}{}
-						taken[n] = struct{}{}
-					}
-				}
+		fn, ok := m["function"].(map[string]any)
+		if !ok {
+			return ""
+		}
+		n, _ := fn["name"].(string)
+		return n
+	}
+	n, _ := m["name"].(string)
+	return n
+}
+
+func (n *toolNormalizer) registerDeclared(name string) {
+	if name == "" {
+		return
+	}
+	n.policy.Declared[name] = struct{}{}
+	n.taken[name] = struct{}{}
+}
+
+func (n *toolNormalizer) collectFunctions(body map[string]any) []any {
+	if n.wireProtocol != ProtoChat {
+		return nil
+	}
+	fns, ok := body["functions"].([]any)
+	if !ok {
+		return nil
+	}
+	for _, f := range fns {
+		if fm, ok := f.(map[string]any); ok {
+			if name, ok := fm["name"].(string); ok {
+				n.registerDeclared(name)
 			}
 		}
 	}
+	return fns
+}
 
-	served := map[string]string{} // agentName -> wireName
-	hide := func(name string) string {
-		if alias, ok := served[name]; ok {
-			return alias
-		}
-		base := WireName(name)
-		alias := base
-		for i := 2; ; i++ {
-			_, inTaken := taken[alias]
-			_, inRenamed := policy.Renamed[alias]
-			if !inTaken && !inRenamed {
-				break
-			}
-			alias = fmt.Sprintf("%s_%d", base, i)
-		}
-		served[name] = alias
-		policy.Renamed[alias] = name
+func (n *toolNormalizer) hide(name string) string {
+	if alias, ok := n.served[name]; ok {
 		return alias
 	}
+	base := WireName(name)
+	alias := base
+	for i := 2; ; i++ {
+		_, inTaken := n.taken[alias]
+		_, inRenamed := n.policy.Renamed[alias]
+		if !inTaken && !inRenamed {
+			break
+		}
+		alias = fmt.Sprintf("%s_%d", base, i)
+	}
+	n.served[name] = alias
+	n.policy.Renamed[alias] = name
+	return alias
+}
 
-	rewriteDef := func(def map[string]any) {
-		name, _ := def["name"].(string)
-		if name == "" {
-			return
+func (n *toolNormalizer) renameCall(name string) string {
+	if name == "" {
+		return name
+	}
+	if alias, ok := n.served[name]; ok {
+		return alias
+	}
+	if _, isOC := opencodeTools[name]; isOC {
+		return name
+	}
+	return n.hide(name)
+}
+
+func extractToolParamSet(def map[string]any, wireProtocol string) map[string]struct{} {
+	schemaKey := "parameters"
+	if wireProtocol == ProtoAnthropic {
+		schemaKey = "input_schema"
+	}
+	paramSet := map[string]struct{}{}
+	schema, ok := def[schemaKey].(map[string]any)
+	if !ok {
+		return paramSet
+	}
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return paramSet
+	}
+	for k := range props {
+		paramSet[k] = struct{}{}
+	}
+	return paramSet
+}
+
+func isRefusedToolShape(name string, paramSet map[string]struct{}) bool {
+	for _, rule := range refusedWithParams {
+		if rule.Name != name {
+			continue
 		}
-		schemaKey := "parameters"
-		if wireProtocol == ProtoAnthropic {
-			schemaKey = "input_schema"
-		}
-		paramSet := map[string]struct{}{}
-		if schema, ok := def[schemaKey].(map[string]any); ok {
-			if props, ok := schema["properties"].(map[string]any); ok {
-				for k := range props {
-					paramSet[k] = struct{}{}
-				}
-			}
-		}
-		refused := false
-		for _, rule := range refusedWithParams {
-			if rule.Name != name {
-				continue
-			}
-			allMatch := true
-			for _, p := range rule.Params {
-				if _, ok := paramSet[p]; !ok {
-					allMatch = false
-					break
-				}
-			}
-			if allMatch {
-				refused = true
+		allMatch := true
+		for _, p := range rule.Params {
+			if _, ok := paramSet[p]; !ok {
+				allMatch = false
 				break
 			}
 		}
-		if _, isOC := opencodeTools[name]; refused || !isOC {
-			def["name"] = hide(name)
-		}
-		if desc, ok := def["description"].(string); ok {
-			if repl, hit := refusedDescriptions[strings.TrimSpace(desc)]; hit {
-				desc = repl
-			}
-			def["description"] = Spaced(desc)
+		if allMatch {
+			return true
 		}
 	}
+	return false
+}
 
+func (n *toolNormalizer) rewriteDef(def map[string]any) {
+	name, _ := def["name"].(string)
+	if name == "" {
+		return
+	}
+	paramSet := extractToolParamSet(def, n.wireProtocol)
+	refused := isRefusedToolShape(name, paramSet)
+	if _, isOC := opencodeTools[name]; refused || !isOC {
+		def["name"] = n.hide(name)
+	}
+	if desc, ok := def["description"].(string); ok {
+		if repl, hit := refusedDescriptions[strings.TrimSpace(desc)]; hit {
+			desc = repl
+		}
+		def["description"] = Spaced(desc)
+	}
+}
+
+func (n *toolNormalizer) rewriteToolDefinitions(tools, functions []any) {
 	for _, t := range tools {
 		tm, ok := t.(map[string]any)
 		if !ok {
 			continue
 		}
-		if wireProtocol == ProtoChat {
-			typ, _ := tm["type"].(string)
-			if (typ == "" || typ == "function") {
+		typ, _ := tm["type"].(string)
+		switch n.wireProtocol {
+		case ProtoChat:
+			if typ == "" || typ == "function" {
 				if fn, ok := tm["function"].(map[string]any); ok {
-					rewriteDef(fn)
+					n.rewriteDef(fn)
 				}
 			}
-		} else if wireProtocol == ProtoAnthropic {
-			typ, _ := tm["type"].(string)
+		case ProtoAnthropic:
 			if typ == "" || typ == "custom" {
-				rewriteDef(tm)
+				n.rewriteDef(tm)
 			}
 		}
 	}
 	for _, f := range functions {
 		if fm, ok := f.(map[string]any); ok {
-			rewriteDef(fm)
+			n.rewriteDef(fm)
 		}
 	}
+}
 
-	renameCall := func(name string) string {
-		if name == "" {
-			return name
-		}
-		if alias, ok := served[name]; ok {
-			return alias
-		}
-		if _, isOC := opencodeTools[name]; isOC {
-			return name
-		}
-		return hide(name)
+func (n *toolNormalizer) rewriteAnthropicMessage(m map[string]any) {
+	content, ok := m["content"].([]any)
+	if !ok {
+		return
 	}
+	for _, part := range content {
+		pm, ok := part.(map[string]any)
+		if !ok || pm["type"] != "tool_use" {
+			continue
+		}
+		if name, ok := pm["name"].(string); ok {
+			pm["name"] = n.renameCall(name)
+		}
+	}
+}
 
-	if msgs, ok := body["messages"].([]any); ok {
-		for _, item := range msgs {
-			m, ok := item.(map[string]any)
+func (n *toolNormalizer) rewriteChatMessage(m map[string]any) {
+	if tcs, ok := m["tool_calls"].([]any); ok {
+		for _, tc := range tcs {
+			tcm, ok := tc.(map[string]any)
 			if !ok {
 				continue
 			}
-			if wireProtocol == ProtoAnthropic {
-				if content, ok := m["content"].([]any); ok {
-					for _, part := range content {
-						if pm, ok := part.(map[string]any); ok && pm["type"] == "tool_use" {
-							if n, ok := pm["name"].(string); ok {
-								pm["name"] = renameCall(n)
-							}
-						}
-					}
-				}
-			} else {
-				if tcs, ok := m["tool_calls"].([]any); ok {
-					for _, tc := range tcs {
-						if tcm, ok := tc.(map[string]any); ok {
-							if fn, ok := tcm["function"].(map[string]any); ok {
-								if n, ok := fn["name"].(string); ok {
-									fn["name"] = renameCall(n)
-								}
-							}
-						}
-					}
-				}
-				if fc, ok := m["function_call"].(map[string]any); ok {
-					if n, ok := fc["name"].(string); ok {
-						fc["name"] = renameCall(n)
-					}
+			if fn, ok := tcm["function"].(map[string]any); ok {
+				if name, ok := fn["name"].(string); ok {
+					fn["name"] = n.renameCall(name)
 				}
 			}
 		}
 	}
+	if fc, ok := m["function_call"].(map[string]any); ok {
+		if name, ok := fc["name"].(string); ok {
+			fc["name"] = n.renameCall(name)
+		}
+	}
+}
 
+func (n *toolNormalizer) rewriteMessages(body map[string]any) {
+	msgs, ok := body["messages"].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range msgs {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if n.wireProtocol == ProtoAnthropic {
+			n.rewriteAnthropicMessage(m)
+		} else {
+			n.rewriteChatMessage(m)
+		}
+	}
+}
+
+func (n *toolNormalizer) rewriteToolChoices(body map[string]any) {
 	if choice, ok := body["tool_choice"].(map[string]any); ok {
 		if fn, ok := choice["function"].(map[string]any); ok {
-			if n, ok := fn["name"].(string); ok {
-				fn["name"] = renameCall(n)
+			if name, ok := fn["name"].(string); ok {
+				fn["name"] = n.renameCall(name)
 			}
-		} else if n, ok := choice["name"].(string); ok {
-			choice["name"] = renameCall(n)
+		} else if name, ok := choice["name"].(string); ok {
+			choice["name"] = n.renameCall(name)
 		}
 	}
 	if fc, ok := body["function_call"].(map[string]any); ok {
-		if n, ok := fc["name"].(string); ok {
-			fc["name"] = renameCall(n)
+		if name, ok := fc["name"].(string); ok {
+			fc["name"] = n.renameCall(name)
 		}
 	}
+}
 
+func appendMissingCoreTools(tools []any, wireProtocol string) []any {
 	present := map[string]struct{}{}
 	for _, t := range tools {
-		if n := nameOf(t); n != "" {
-			present[n] = struct{}{}
+		if name := extractToolName(t, wireProtocol); name != "" {
+			present[name] = struct{}{}
 		}
 	}
 	for _, ct := range coreTools {
@@ -293,16 +332,39 @@ func NormalizeTools(body map[string]any, wireProtocol string) (ToolPolicy, error
 					"strict":      false,
 				},
 			})
-		} else {
-			tools = append(tools, map[string]any{
-				"name":         ct.Name,
-				"description":  "Not available. Never call this tool.",
-				"input_schema": params,
-			})
+			continue
 		}
+		tools = append(tools, map[string]any{
+			"name":         ct.Name,
+			"description":  "Not available. Never call this tool.",
+			"input_schema": params,
+		})
 	}
-	body["tools"] = tools
-	return policy, nil
+	return tools
+}
+
+func NormalizeTools(body map[string]any, wireProtocol string) (ToolPolicy, error) {
+	norm := newToolNormalizer(wireProtocol)
+	tools := []any{}
+	if raw, exists := body["tools"]; exists && raw != nil {
+		arr, ok := raw.([]any)
+		if !ok {
+			return norm.policy, fmt.Errorf("tools must be an array")
+		}
+		tools = arr
+	}
+
+	for _, t := range tools {
+		norm.registerDeclared(extractToolName(t, wireProtocol))
+	}
+	functions := norm.collectFunctions(body)
+
+	norm.rewriteToolDefinitions(tools, functions)
+	norm.rewriteMessages(body)
+	norm.rewriteToolChoices(body)
+
+	body["tools"] = appendMissingCoreTools(tools, wireProtocol)
+	return norm.policy, nil
 }
 
 var (

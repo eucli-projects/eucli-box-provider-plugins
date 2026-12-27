@@ -1,7 +1,20 @@
-# 编译产物与本地开发临时文件
-provider-plugins/*/binary/
-*.exe
-*.test
-*.out
+# === Base (eucli-repo-base): 通用临时产物、本机私有配置与系统杂项 ===
+.tmp/
+.cache/
+.env
+.env.local
+.env.*.local
+*.local.json
 .DS_Store
 Thumbs.db
+desktop.ini
+
+# === Overlay (eucli-test-base): 测试与验证产物 ===
+dist/
+*.test
+*.out
+coverage.*
+
+# === Overlay (eucli-box-provider-plugins): 供应商插件编译产物 ===
+provider-plugins/*/binary/
+*.exe
