@@ -2,6 +2,13 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "version": "0.2.1",
+      "date": "2026-12-29",
+      "changes": [
+        "修复 OpenAI 官方订阅通道前缀缓存不命中问题：发往 /v1/responses 的请求同步携带 Session-Id 与 Thread-Id 规范连字符请求头（优先透传宿主会话头，缺失时自动回退至请求体 prompt_cache_key 或按开场前缀确定性派生 RFC 4122 UUID），并剥离旧版带下划线会话头"
+      ]
+    },
+    {
       "version": "0.2.0",
       "date": "2026-12-29",
       "changes": [
