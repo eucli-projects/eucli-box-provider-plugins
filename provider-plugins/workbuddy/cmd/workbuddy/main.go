@@ -11,7 +11,7 @@ import (
 
 const (
 	pluginID    = "workbuddy"
-	dataVersion = "1.0.0"
+	dataVersion = "2.0.0"
 )
 
 func main() {

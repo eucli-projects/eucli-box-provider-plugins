@@ -101,8 +101,9 @@ func TestBrowserAuthLifecycleAndInstanceIsolation(t *testing.T) {
 		t.Fatalf("api_key auth = %#v err = %v", keyRes, err)
 	}
 
-	if err := driver.AuthLogout(context.Background(), instA); err != nil {
-		t.Fatalf("AuthLogout(instA) error = %v", err)
+	logoutA, err := driver.AuthLogout(context.Background(), instA, "")
+	if err != nil || logoutA.Authenticated {
+		t.Fatalf("AuthLogout(instA) = %#v err = %v", logoutA, err)
 	}
 	statusA, _ := driver.AuthStatus(context.Background(), instA)
 	statusB2, _ := driver.AuthStatus(context.Background(), instB)
@@ -130,8 +131,10 @@ func TestListModelsFreeOnlyAndDualProtocols(t *testing.T) {
 
 	driver := NewDriver(Options{ChinaEndpoint: srv.URL, HTTPClient: srv.Client()})
 	dir := t.TempDir()
-	if err := writeAccount(dir, &Account{Source: "browser", Edition: "china", Access: "tok-1", UID: "u1"}); err != nil {
-		t.Fatalf("writeAccount: %v", err)
+	store := &AccountStore{Version: accountStoreVersion}
+	store.upsertAccount(Account{Source: "browser", Edition: "china", Access: "tok-1", UID: "u1"})
+	if err := writeAccountStore(dir, store); err != nil {
+		t.Fatalf("writeAccountStore: %v", err)
 	}
 
 	allModels, err := driver.ListModels(context.Background(), protocol.InstanceContext{
@@ -222,8 +225,10 @@ func TestChatExecutionGzipCollapseExtraFieldsAnd401Refresh(t *testing.T) {
 
 	driver := NewDriver(Options{ChinaEndpoint: srv.URL, HTTPClient: srv.Client()})
 	dir := t.TempDir()
-	if err := writeAccount(dir, &Account{Source: "browser", Edition: "china", Access: "tok-old", Refresh: "ref-old", UID: "u1"}); err != nil {
-		t.Fatalf("writeAccount: %v", err)
+	store := &AccountStore{Version: accountStoreVersion}
+	store.upsertAccount(Account{Source: "browser", Edition: "china", Access: "tok-old", Refresh: "ref-old", UID: "u1"})
+	if err := writeAccountStore(dir, store); err != nil {
+		t.Fatalf("writeAccountStore: %v", err)
 	}
 	inst := protocol.InstanceContext{InstanceID: "p1", InstanceDataDir: dir, InstanceConfig: map[string]any{"edition": "china"}}
 
@@ -249,9 +254,9 @@ func TestChatExecutionGzipCollapseExtraFieldsAnd401Refresh(t *testing.T) {
 	}
 
 	// 确认刷新后的 token 已持久化到 auth.json
-	saved, err := readAccount(dir)
-	if err != nil || saved.Access != "tok-new" || saved.Refresh != "ref-new" {
-		t.Fatalf("saved account not refreshed: %#v err=%v", saved, err)
+	savedStore, err := readAccountStore(dir)
+	if err != nil || len(savedStore.Accounts) != 1 || savedStore.Accounts[0].Access != "tok-new" || savedStore.Accounts[0].Refresh != "ref-new" {
+		t.Fatalf("saved account not refreshed: %#v err=%v", savedStore, err)
 	}
 
 	// 第 2 轮（流式）：验证 extra_fields 自动回填到上一轮 assistant 消息
@@ -318,7 +323,9 @@ func TestAnthropicMessagesStripsUnsignedThinkingAndRetries11159(t *testing.T) {
 
 	driver := NewDriver(Options{ChinaEndpoint: srv.URL, HTTPClient: srv.Client()})
 	dir := t.TempDir()
-	_ = writeAccount(dir, &Account{Source: "key", Edition: "china", Access: "sk_test", UID: "anonymous_sk_test"})
+	store := &AccountStore{Version: accountStoreVersion}
+	store.upsertAccount(Account{Source: "key", Edition: "china", Access: "sk_test", UID: "anonymous_sk_test"})
+	_ = writeAccountStore(dir, store)
 	body, _ := json.Marshal(map[string]any{
 		"model":  "claude-sonnet-5.5",
 		"stream": false,

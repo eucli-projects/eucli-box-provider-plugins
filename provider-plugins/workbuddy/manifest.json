@@ -2,10 +2,10 @@
   "protocolVersion": 1,
   "id": "workbuddy",
   "name": "WorkBuddy",
-  "description": "腾讯 WorkBuddy 供应商插件（支持国内版与国际版、浏览器扫码/手机号登录及 API Key，支持免费 DeepSeek 等多模型与多账号实例隔离）",
-  "version": "0.1.0",
+  "description": "腾讯 WorkBuddy 供应商插件（支持国内版与国际版、浏览器扫码/手机号登录及 API Key、单实例多账号池与顺序/随机/故障自动切换轮询调度）",
+  "version": "0.2.0",
   "eucliBoxCompatibility": {
-    "minimumVersion": "0.1.41",
+    "minimumVersion": "0.1.43",
     "maximumVersionExclusive": "0.2.0"
   },
   "hosting": {
@@ -22,6 +22,7 @@
     }
   ],
   "defaultProtocol": "openai",
+  "multiAccountAuth": true,
   "configSchema": {
     "type": "object",
     "properties": {
@@ -33,6 +34,17 @@
         "enumLabels": {
           "china": "中国版（copilot.tencent.com）",
           "intl": "国际版（www.workbuddy.ai）"
+        }
+      },
+      "accountRoutingMode": {
+        "type": "string",
+        "title": "多账号调度模式",
+        "description": "同一供应商内登录多个账号时的请求分配方式（默认顺序发送）；任意模式遇到限流、额度/积分不足、5xx 故障或单号凭据失效时均会自动切换下一个可用账号并冷却故障号。",
+        "enum": ["sequential", "random", "failover"],
+        "enumLabels": {
+          "sequential": "顺序发送（逐次轮询 + 故障自动切换）",
+          "random": "随机发送（随机分配 + 故障自动切换）",
+          "failover": "故障自动切换（优先使用当前生效账号，故障时顺位切号）"
         }
       },
       "freeOnly": {

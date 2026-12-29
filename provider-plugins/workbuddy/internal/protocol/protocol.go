@@ -32,6 +32,7 @@ const (
 	MessageAuthStart    = "auth_start"
 	MessageAuthPoll     = "auth_poll"
 	MessageAuthStatus   = "auth_status"
+	MessageAuthSelect   = "auth_select"
 	MessageAuthLogout   = "auth_logout"
 	MessageAuthResult   = "auth_result"
 	MessageEvent        = "event"
@@ -50,18 +51,31 @@ type ModelEntry struct {
 	DefaultReasoningEffort string `json:"defaultReasoningEffort,omitempty"`
 }
 
+type AuthAccount struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Email       string `json:"email,omitempty"`
+	MethodID    string `json:"methodId,omitempty"`
+	Active      bool   `json:"active,omitempty"`
+	ExpiresAt   string `json:"expiresAt,omitempty"`
+	NeedsReauth bool   `json:"needsReauth,omitempty"`
+	Message     string `json:"message,omitempty"`
+}
+
 type AuthResult struct {
-	Status          string `json:"status,omitempty"`
-	AuthSessionID   string `json:"authSessionId,omitempty"`
-	MethodID        string `json:"methodId,omitempty"`
-	VerificationURL string `json:"verificationUrl,omitempty"`
-	UserCode        string `json:"userCode,omitempty"`
-	Instructions    string `json:"instructions,omitempty"`
-	Authenticated   bool   `json:"authenticated,omitempty"`
-	AccountLabel    string `json:"accountLabel,omitempty"`
-	ExpiresAt       string `json:"expiresAt,omitempty"`
-	NeedsReauth     bool   `json:"needsReauth,omitempty"`
-	Message         string `json:"message,omitempty"`
+	Status          string        `json:"status,omitempty"`
+	AuthSessionID   string        `json:"authSessionId,omitempty"`
+	MethodID        string        `json:"methodId,omitempty"`
+	VerificationURL string        `json:"verificationUrl,omitempty"`
+	UserCode        string        `json:"userCode,omitempty"`
+	Instructions    string        `json:"instructions,omitempty"`
+	Authenticated   bool          `json:"authenticated,omitempty"`
+	AccountLabel    string        `json:"accountLabel,omitempty"`
+	ExpiresAt       string        `json:"expiresAt,omitempty"`
+	NeedsReauth     bool          `json:"needsReauth,omitempty"`
+	Message         string        `json:"message,omitempty"`
+	ActiveAccountID string        `json:"activeAccountId,omitempty"`
+	Accounts        []AuthAccount `json:"accounts,omitempty"`
 }
 
 type Message struct {
@@ -93,6 +107,7 @@ type Message struct {
 	Models          []ModelEntry        `json:"models,omitempty"`
 	MethodID        string              `json:"methodId,omitempty"`
 	AuthSessionID   string              `json:"authSessionId,omitempty"`
+	AccountID       string              `json:"accountId,omitempty"`
 	AuthInput       map[string]any      `json:"authInput,omitempty"`
 	Auth            *AuthResult         `json:"auth,omitempty"`
 	Event           string              `json:"event,omitempty"`
@@ -135,7 +150,9 @@ type Driver interface {
 	AuthStart(ctx context.Context, inst InstanceContext, methodID string, input map[string]any) (AuthResult, error)
 	AuthPoll(ctx context.Context, inst InstanceContext, authSessionID string) (AuthResult, error)
 	AuthStatus(ctx context.Context, inst InstanceContext) (AuthResult, error)
-	AuthLogout(ctx context.Context, inst InstanceContext) error
+	AuthSelect(ctx context.Context, inst InstanceContext, accountID string) (AuthResult, error)
+	AuthLogout(ctx context.Context, inst InstanceContext, accountID string) (AuthResult, error)
+	Close()
 }
 
 type ServeOptions struct {
@@ -156,6 +173,8 @@ func ServeStreams(in io.Reader, out io.Writer, opts ServeOptions) error {
 	if pluginID == "" {
 		return fmt.Errorf("plugin id is required")
 	}
+	defer opts.Driver.Close()
+
 	dec := json.NewDecoder(in)
 	dec.UseNumber()
 	enc := json.NewEncoder(out)
@@ -182,84 +201,100 @@ func ServeStreams(in io.Reader, out io.Writer, opts ServeOptions) error {
 		return fmt.Errorf("write ready: %w", err)
 	}
 
-	var cancelMu sync.Mutex
-	cancels := map[string]context.CancelFunc{}
-	registerCancel := func(reqID string, cancel context.CancelFunc) {
-		if reqID == "" {
-			return
-		}
-		cancelMu.Lock()
-		cancels[reqID] = cancel
-		cancelMu.Unlock()
-	}
-	unregisterCancel := func(reqID string) {
-		if reqID == "" {
-			return
-		}
-		cancelMu.Lock()
-		delete(cancels, reqID)
-		cancelMu.Unlock()
-	}
-	triggerCancel := func(reqID string) {
-		cancelMu.Lock()
-		cancel := cancels[reqID]
-		cancelMu.Unlock()
-		if cancel != nil {
-			cancel()
-		}
-	}
-	cancelAll := func() {
-		cancelMu.Lock()
-		list := make([]context.CancelFunc, 0, len(cancels))
-		for _, c := range cancels {
-			list = append(list, c)
-		}
-		cancelMu.Unlock()
-		for _, c := range list {
-			c()
-		}
-	}
+	cancels := newCancelRegistry()
+	defer cancels.cancelAll()
 
 	for {
 		var msg Message
 		if err := dec.Decode(&msg); err != nil {
-			cancelAll()
 			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return fmt.Errorf("read message: %w", err)
 		}
-		switch msg.Type {
-		case MessagePing:
-			if err := send(Message{Type: MessagePong, Sequence: msg.Sequence}); err != nil {
-				cancelAll()
-				return err
-			}
-		case MessageStop:
-			cancelAll()
-			return nil
-		case MessageCancel:
-			triggerCancel(strings.TrimSpace(msg.RequestID))
-		case MessageListModels, MessageHTTPRequest, MessageAuthStart, MessageAuthPoll, MessageAuthStatus, MessageAuthLogout:
-			reqMsg := msg
-			ctx := context.Background()
-			var cancel context.CancelFunc
-			if reqMsg.TimeoutMs > 0 {
-				ctx, cancel = context.WithTimeout(ctx, time.Duration(reqMsg.TimeoutMs)*time.Millisecond)
-			} else {
-				ctx, cancel = context.WithCancel(ctx)
-			}
-			reqID := strings.TrimSpace(reqMsg.RequestID)
-			registerCancel(reqID, cancel)
-			go func() {
-				defer func() {
-					unregisterCancel(reqID)
-					cancel()
-				}()
-				dispatch(ctx, opts.Driver, reqMsg, send)
-			}()
+		if stop, err := handleControlMessage(msg, send, cancels, opts.Driver); err != nil || stop {
+			return err
 		}
 	}
+}
+
+type cancelRegistry struct {
+	mu    sync.Mutex
+	items map[string]context.CancelFunc
+}
+
+func newCancelRegistry() *cancelRegistry {
+	return &cancelRegistry{items: map[string]context.CancelFunc{}}
+}
+
+func (r *cancelRegistry) register(reqID string, cancel context.CancelFunc) {
+	if reqID == "" {
+		return
+	}
+	r.mu.Lock()
+	r.items[reqID] = cancel
+	r.mu.Unlock()
+}
+
+func (r *cancelRegistry) unregister(reqID string) {
+	if reqID == "" {
+		return
+	}
+	r.mu.Lock()
+	delete(r.items, reqID)
+	r.mu.Unlock()
+}
+
+func (r *cancelRegistry) trigger(reqID string) {
+	r.mu.Lock()
+	cancel := r.items[reqID]
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (r *cancelRegistry) cancelAll() {
+	r.mu.Lock()
+	list := make([]context.CancelFunc, 0, len(r.items))
+	for _, c := range r.items {
+		list = append(list, c)
+	}
+	r.mu.Unlock()
+	for _, c := range list {
+		c()
+	}
+}
+
+func handleControlMessage(msg Message, send func(Message) error, cancels *cancelRegistry, driver Driver) (bool, error) {
+	switch msg.Type {
+	case MessagePing:
+		return false, send(Message{Type: MessagePong, Sequence: msg.Sequence})
+	case MessageStop:
+		return true, nil
+	case MessageCancel:
+		cancels.trigger(strings.TrimSpace(msg.RequestID))
+		return false, nil
+	case MessageListModels, MessageHTTPRequest, MessageAuthStart, MessageAuthPoll, MessageAuthStatus, MessageAuthSelect, MessageAuthLogout:
+		reqMsg := msg
+		ctx := context.Background()
+		var cancel context.CancelFunc
+		if reqMsg.TimeoutMs > 0 {
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(reqMsg.TimeoutMs)*time.Millisecond)
+		} else {
+			ctx, cancel = context.WithCancel(ctx)
+		}
+		reqID := strings.TrimSpace(reqMsg.RequestID)
+		cancels.register(reqID, cancel)
+		go func() {
+			defer func() {
+				cancels.unregister(reqID)
+				cancel()
+			}()
+			dispatch(ctx, driver, reqMsg, send)
+		}()
+	}
+	return false, nil
 }
 
 func dispatch(ctx context.Context, driver Driver, msg Message, send func(Message) error) {
@@ -277,79 +312,85 @@ func dispatch(ctx context.Context, driver Driver, msg Message, send func(Message
 		}
 		_ = send(Message{Type: MessageModelsResult, RequestID: msg.RequestID, Status: StatusSuccess, Models: models})
 	case MessageAuthStart:
-		res, err := driver.AuthStart(ctx, inst, strings.TrimSpace(msg.MethodID), msg.AuthInput)
-		if err != nil {
-			_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
-			return
-		}
-		_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusSuccess, Auth: &res})
+		sendAuthReply(msg.RequestID, send, func() (AuthResult, error) {
+			return driver.AuthStart(ctx, inst, strings.TrimSpace(msg.MethodID), msg.AuthInput)
+		})
 	case MessageAuthPoll:
-		res, err := driver.AuthPoll(ctx, inst, strings.TrimSpace(msg.AuthSessionID))
-		if err != nil {
-			_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
-			return
-		}
-		_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusSuccess, Auth: &res})
+		sendAuthReply(msg.RequestID, send, func() (AuthResult, error) {
+			return driver.AuthPoll(ctx, inst, strings.TrimSpace(msg.AuthSessionID))
+		})
 	case MessageAuthStatus:
-		res, err := driver.AuthStatus(ctx, inst)
-		if err != nil {
-			_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
-			return
-		}
-		_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusSuccess, Auth: &res})
+		sendAuthReply(msg.RequestID, send, func() (AuthResult, error) {
+			return driver.AuthStatus(ctx, inst)
+		})
+	case MessageAuthSelect:
+		sendAuthReply(msg.RequestID, send, func() (AuthResult, error) {
+			return driver.AuthSelect(ctx, inst, strings.TrimSpace(msg.AccountID))
+		})
 	case MessageAuthLogout:
-		if err := driver.AuthLogout(ctx, inst); err != nil {
-			_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
-			return
-		}
-		_ = send(Message{Type: MessageAuthResult, RequestID: msg.RequestID, Status: StatusSuccess, Auth: &AuthResult{Authenticated: false}})
+		sendAuthReply(msg.RequestID, send, func() (AuthResult, error) {
+			return driver.AuthLogout(ctx, inst, strings.TrimSpace(msg.AccountID))
+		})
 	case MessageHTTPRequest:
-		var body []byte
-		if msg.BodyBase64 != "" {
-			decoded, err := base64.StdEncoding.DecodeString(msg.BodyBase64)
-			if err != nil {
-				if msg.Stream {
-					_ = send(Message{Type: MessageHTTPEnd, RequestID: msg.RequestID, Status: StatusError, Error: "invalid bodyBase64: " + err.Error()})
-				} else {
-					_ = send(Message{Type: MessageHTTPResponse, RequestID: msg.RequestID, Status: StatusError, Error: "invalid bodyBase64: " + err.Error()})
-				}
-				return
-			}
-			body = decoded
-		}
-		req := HTTPRequest{
-			Instance: inst,
-			ModelID:  strings.TrimSpace(msg.ModelID),
-			Protocol: strings.TrimSpace(msg.Protocol),
-			Stream:   msg.Stream,
-			Method:   strings.TrimSpace(msg.Method),
-			Path:     strings.TrimSpace(msg.Path),
-			Headers:  msg.Headers,
-			Body:     body,
-		}
-		if !req.Stream {
-			resp, err := driver.ExecuteHTTP(ctx, req)
-			if err != nil {
-				_ = send(Message{Type: MessageHTTPResponse, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
-				return
-			}
-			_ = send(Message{
-				Type:            MessageHTTPResponse,
-				RequestID:       msg.RequestID,
-				Status:          StatusSuccess,
-				StatusCode:      resp.StatusCode,
-				ResponseHeaders: resp.Headers,
-				BodyBase64:      base64.StdEncoding.EncodeToString(resp.Body),
-			})
-			return
-		}
-		sw := &channelStreamWriter{requestID: msg.RequestID, send: send}
-		if err := driver.ExecuteHTTPStream(ctx, req, sw); err != nil {
-			_ = send(Message{Type: MessageHTTPEnd, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
-			return
-		}
-		_ = send(Message{Type: MessageHTTPEnd, RequestID: msg.RequestID, Status: StatusSuccess})
+		dispatchHTTP(ctx, driver, inst, msg, send)
 	}
+}
+
+func sendAuthReply(requestID string, send func(Message) error, fn func() (AuthResult, error)) {
+	res, err := fn()
+	if err != nil {
+		_ = send(Message{Type: MessageAuthResult, RequestID: requestID, Status: StatusError, Error: err.Error()})
+		return
+	}
+	_ = send(Message{Type: MessageAuthResult, RequestID: requestID, Status: StatusSuccess, Auth: &res})
+}
+
+func dispatchHTTP(ctx context.Context, driver Driver, inst InstanceContext, msg Message, send func(Message) error) {
+	var body []byte
+	if msg.BodyBase64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(msg.BodyBase64)
+		if err != nil {
+			if msg.Stream {
+				_ = send(Message{Type: MessageHTTPEnd, RequestID: msg.RequestID, Status: StatusError, Error: "invalid bodyBase64: " + err.Error()})
+			} else {
+				_ = send(Message{Type: MessageHTTPResponse, RequestID: msg.RequestID, Status: StatusError, Error: "invalid bodyBase64: " + err.Error()})
+			}
+			return
+		}
+		body = decoded
+	}
+	req := HTTPRequest{
+		Instance: inst,
+		ModelID:  strings.TrimSpace(msg.ModelID),
+		Protocol: strings.TrimSpace(msg.Protocol),
+		Stream:   msg.Stream,
+		Method:   strings.TrimSpace(msg.Method),
+		Path:     strings.TrimSpace(msg.Path),
+		Headers:  msg.Headers,
+		Body:     body,
+	}
+	if !req.Stream {
+		resp, err := driver.ExecuteHTTP(ctx, req)
+		if err != nil {
+			_ = send(Message{Type: MessageHTTPResponse, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
+			return
+		}
+		_ = send(Message{
+			Type:            MessageHTTPResponse,
+			RequestID:       msg.RequestID,
+			Status:          StatusSuccess,
+			StatusCode:      resp.StatusCode,
+			ResponseHeaders: resp.Headers,
+			BodyBase64:      base64.StdEncoding.EncodeToString(resp.Body),
+		})
+		return
+	}
+	sw := &channelStreamWriter{requestID: msg.RequestID, send: send}
+	if err := driver.ExecuteHTTPStream(ctx, req, sw); err != nil {
+		_ = send(Message{Type: MessageHTTPEnd, RequestID: msg.RequestID, Status: StatusError, Error: err.Error()})
+		return
+	}
+	_ = send(Message{Type: MessageHTTPEnd, RequestID: msg.RequestID, Status: StatusSuccess})
 }
 
 type channelStreamWriter struct {

@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -33,6 +32,7 @@ const (
 )
 
 type Account struct {
+	ID               string `json:"id,omitempty"`
 	Source           string `json:"source"` // "browser" | "key"
 	Edition          string `json:"edition,omitempty"`
 	Access           string `json:"access"`
@@ -189,55 +189,6 @@ func firstNonEmpty(values ...string) string {
 
 func authFilePath(instanceDataDir string) string {
 	return filepath.Join(instanceDataDir, authFileName)
-}
-
-func readAccount(instanceDataDir string) (*Account, error) {
-	if strings.TrimSpace(instanceDataDir) == "" {
-		return nil, os.ErrNotExist
-	}
-	raw, err := os.ReadFile(authFilePath(instanceDataDir))
-	if err != nil {
-		return nil, err
-	}
-	var acct Account
-	if err := json.Unmarshal(raw, &acct); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(acct.Access) == "" {
-		return nil, os.ErrNotExist
-	}
-	return &acct, nil
-}
-
-func writeAccount(instanceDataDir string, acct *Account) error {
-	if strings.TrimSpace(instanceDataDir) == "" {
-		return fmt.Errorf("instanceDataDir is required")
-	}
-	if err := os.MkdirAll(instanceDataDir, 0o700); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(acct, "", "  ")
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	target := authFilePath(instanceDataDir)
-	tmp := fmt.Sprintf("%s.%d.%s.tmp", target, os.Getpid(), randomHex16()[:8])
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, target)
-}
-
-func deleteAccount(instanceDataDir string) error {
-	if strings.TrimSpace(instanceDataDir) == "" {
-		return nil
-	}
-	err := os.Remove(authFilePath(instanceDataDir))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	return err
 }
 
 func parseJWTClaims(token string) (iat int64, exp int64) {
@@ -421,7 +372,7 @@ func (d *Driver) startBrowserSignIn(ctx context.Context, site Site, instID strin
 		Site:            site,
 		State:           resp.State,
 		VerificationURL: parsed.String(),
-		Deadline:        time.Now().Add(signInTTL),
+		Deadline:        d.now().Add(signInTTL),
 	}
 	d.authMu.Lock()
 	d.pendingAuth[sid] = sess
@@ -522,40 +473,54 @@ func formatAccountLabel(nickname, phone, uid, entID, entName string) string {
 	return team
 }
 
-// ensureFreshAccount 加载并按需续期该实例的账号凭据；通过按实例互斥锁保证刷新令牌不会被并发消费两次。
-func (d *Driver) ensureFreshAccount(ctx context.Context, site Site, dataDir string, forceRefresh bool) (*Account, error) {
+// ensureFreshAccountByID 加载并按需续期该实例指定账号的凭据；
+// 通过按实例互斥锁保证同一刷新令牌不会被并发消费两次，且不相互覆盖同池内其他账号。
+func (d *Driver) ensureFreshAccountByID(ctx context.Context, site Site, dataDir string, accountID string, forceRefresh bool) (*Account, error) {
 	mu := d.instanceLock(dataDir)
 	mu.Lock()
 	defer mu.Unlock()
 
-	acct, err := readAccount(dataDir)
+	store, err := readAccountStore(dataDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("%s 尚未登录，请在供应商详情中完成账号认证", site.Name)
-		}
 		return nil, fmt.Errorf("读取 %s 凭据失败：%w", site.Name, err)
 	}
+	if len(store.Accounts) == 0 {
+		return nil, fmt.Errorf("%s 尚未登录，请在供应商详情中完成账号认证", site.Name)
+	}
+	targetID := strings.TrimSpace(accountID)
+	if targetID == "" {
+		targetID = store.ActiveAccountID
+	}
+	acct, idx := store.findAccount(targetID)
+	if idx < 0 || acct == nil {
+		return nil, fmt.Errorf("未找到指定的 %s 账号 (%s)", site.Name, targetID)
+	}
 	if acct.Source == "key" {
-		return acct, nil
+		cp := *acct
+		return &cp, nil
 	}
 	if acct.RevokedReason != "" {
-		return nil, fmt.Errorf("%s 登录已失效（%s），请重新登录", site.Name, acct.RevokedReason)
+		return nil, fmt.Errorf("%s 账号 %s 登录已失效（%s），请重新登录", site.Name, acct.displayLabel(site), acct.RevokedReason)
 	}
 
-	now := time.Now()
+	now := d.now()
+	retryKey := dataDir + "|" + acct.ID
 	stale := acct.isStale(now)
 	ahead := !stale && acct.needsAheadRefresh(now)
 	if !forceRefresh && !stale && !ahead {
-		return acct, nil
+		cp := *acct
+		return &cp, nil
 	}
-	if ahead && !forceRefresh && d.isAheadBackingOff(dataDir, now) {
-		return acct, nil
+	if ahead && !forceRefresh && d.isAheadBackingOff(retryKey, now) {
+		cp := *acct
+		return &cp, nil
 	}
 	if !acct.refreshable(now) {
 		if !forceRefresh && !stale && acct.Access != "" {
-			return acct, nil
+			cp := *acct
+			return &cp, nil
 		}
-		return nil, fmt.Errorf("%s 刷新令牌已过期，请重新登录", site.Name)
+		return nil, fmt.Errorf("%s 账号 %s 刷新令牌已过期，请重新登录", site.Name, acct.displayLabel(site))
 	}
 
 	headers := map[string]string{
@@ -570,33 +535,39 @@ func (d *Driver) ensureFreshAccount(ctx context.Context, site Site, dataDir stri
 	raw, err := d.callAPI(ctx, site.EndpointFor(acct), site, http.MethodPost, "/v2/plugin/auth/token/refresh", headers, map[string]any{})
 	if err != nil {
 		if isSignInGone(err) {
-			acct.RevokedReason = err.Error()
-			acct.RevokedAt = now.UnixMilli()
-			_ = writeAccount(dataDir, acct)
-			return nil, fmt.Errorf("%s 登录已失效（%s），请重新登录", site.Name, err.Error())
+			store.Accounts[idx].RevokedReason = err.Error()
+			store.Accounts[idx].RevokedAt = now.UnixMilli()
+			_ = writeAccountStore(dataDir, store)
+			return nil, fmt.Errorf("%s 账号 %s 登录已失效（%s），请重新登录", site.Name, acct.displayLabel(site), err.Error())
 		}
 		if ahead && !forceRefresh {
-			d.recordAheadFailure(dataDir, now)
-			return acct, nil
+			d.recordAheadFailure(retryKey, now)
+			cp := *acct
+			return &cp, nil
 		}
 		if !forceRefresh && acct.Access != "" && !stale {
-			return acct, nil
+			cp := *acct
+			return &cp, nil
 		}
-		return nil, fmt.Errorf("%s 令牌刷新失败：%w", site.Name, err)
+		return nil, fmt.Errorf("%s 账号 %s 令牌刷新失败：%w", site.Name, acct.displayLabel(site), err)
 	}
 	next, err := mergeTokenPayload(acct, raw, now)
 	if err != nil {
 		if ahead && !forceRefresh {
-			d.recordAheadFailure(dataDir, now)
-			return acct, nil
+			d.recordAheadFailure(retryKey, now)
+			cp := *acct
+			return &cp, nil
 		}
 		return nil, err
 	}
-	if err := writeAccount(dataDir, next); err != nil {
+	next.ID = acct.ID
+	store.Accounts[idx] = *next
+	if err := writeAccountStore(dataDir, store); err != nil {
 		return nil, fmt.Errorf("保存刷新后的凭据失败：%w", err)
 	}
-	d.clearAheadFailure(dataDir)
-	return next, nil
+	d.clearAheadFailure(retryKey)
+	cp := *next
+	return &cp, nil
 }
 
 func (d *Driver) isAheadBackingOff(key string, now time.Time) bool {
