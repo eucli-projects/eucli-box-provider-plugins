@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      "version": "0.1.0",
+      "date": "2026-12-29",
+      "changes": [
+        "首次发布：OpenAI ChatGPT 官方订阅供应商插件（原生 Go 单文件，零外部运行时依赖）。",
+        "完整实现 OpenAI 官方 Sign in with ChatGPT 动态客户端注册（OAuth 2.0 + PKCE + OIDC JWKS RS256 验签）、本地回环回调、Windows DPAPI 加密存储与按账号单飞令牌刷新。",
+        "支持在同一供应商实例中同时保存多个已登录 ChatGPT 账号、手动切换当前生效账号以及单号/全部退出注销（严格不做自动轮询）。",
+        "内置 OpenAI Chat Completions ↔ OpenAI Responses API（强制 stream: true / store: false）实时双向协议转换，支持模型自动发现、多轮工具调用、视觉输入、思维链摘要与加密思考态透传。"
+      ]
+    }
+  ]
+}
