@@ -2,10 +2,10 @@
   "protocolVersion": 1,
   "id": "openai-chatgpt",
   "name": "OpenAI ChatGPT 订阅",
-  "description": "通过 OpenAI 官方 Sign in with ChatGPT（OAuth 2.0 + PKCE）登录 ChatGPT 订阅账号并使用套餐额度（支持多账号保存与手动切换生效，不做自动轮询）",
-  "version": "0.1.0",
+  "description": "通过 OpenAI 官方 Sign in with ChatGPT（OAuth 2.0 + PKCE）登录 ChatGPT 订阅账号并使用套餐额度（支持多账号保存与手动切换生效，原生 OpenAI Responses 零翻译直通）",
+  "version": "0.2.0",
   "eucliBoxCompatibility": {
-    "minimumVersion": "0.1.43",
+    "minimumVersion": "0.1.44",
     "maximumVersionExclusive": "0.2.0"
   },
   "hosting": {
@@ -21,7 +21,10 @@
       "path": "binary/openai-chatgpt.exe"
     }
   ],
-  "defaultProtocol": "openai",
+  "defaultProtocol": "openai_responses",
+  "protocols": [
+    "openai_responses"
+  ],
   "multiAccountAuth": true,
   "authMethods": [
     {

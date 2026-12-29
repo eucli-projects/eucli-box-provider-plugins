@@ -32,8 +32,8 @@ type Options struct {
 }
 
 // Driver 实现 eucli-box 供应商插件协议：通过 OpenAI 官方 Sign in with ChatGPT
-// 保存多个已登录账号、支持手动切换当前生效账号（不做自动轮询），并将 OpenAI Chat Completions
-// 协议请求无感转换为 /v1/responses 流式直连调用。
+// 保存多个已登录账号、支持手动切换当前生效账号（不做自动轮询），并对宿主构造的原生
+// OpenAI Responses（openai_responses）请求做零翻译直通转发。
 type Driver struct {
 	issuerURL         string
 	apiBaseURL        string
@@ -306,7 +306,7 @@ func (d *Driver) ListModels(ctx context.Context, inst protocol.InstanceContext) 
 // ---- Inference ----
 
 func (d *Driver) ExecuteHTTP(ctx context.Context, req protocol.HTTPRequest) (protocol.HTTPResponse, error) {
-	resp, model, acctLabel, err := d.doResponsesRequest(ctx, req)
+	resp, acctLabel, err := d.doResponsesRequest(ctx, req)
 	if err != nil {
 		return protocol.HTTPResponse{}, err
 	}
@@ -316,7 +316,7 @@ func (d *Driver) ExecuteHTTP(ctx context.Context, req protocol.HTTPRequest) (pro
 		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorResponseBytes))
 		return buildOpenAIErrorHTTPResponse(resp.StatusCode, rawErr, acctLabel), nil
 	}
-	body, err := collapseResponsesToChatJSON(resp.Body, model, d.now())
+	body, err := extractCompletedResponseJSON(resp.Body, acctLabel)
 	if err != nil {
 		return buildOpenAIErrorHTTPResponse(http.StatusBadGateway, mustMarshalErrorPayload("stream_error", err.Error()), acctLabel), nil
 	}
@@ -328,7 +328,7 @@ func (d *Driver) ExecuteHTTP(ctx context.Context, req protocol.HTTPRequest) (pro
 }
 
 func (d *Driver) ExecuteHTTPStream(ctx context.Context, req protocol.HTTPRequest, w protocol.StreamWriter) error {
-	resp, model, acctLabel, err := d.doResponsesRequest(ctx, req)
+	resp, acctLabel, err := d.doResponsesRequest(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -348,38 +348,38 @@ func (d *Driver) ExecuteHTTPStream(ctx context.Context, req protocol.HTTPRequest
 	}); err != nil {
 		return err
 	}
-	return relayResponsesAsChatSSE(resp.Body, model, d.now(), w)
+	return relayRawStream(resp.Body, w)
 }
 
 // doResponsesRequest 只使用当前手动选中的生效账号；401 时仅对当前账号刷新一次令牌并重试一次，
 // 遇到 429 额度耗尽或权限异常直接返回，绝不静默切换到其他已保存账号。
-func (d *Driver) doResponsesRequest(ctx context.Context, req protocol.HTTPRequest) (*http.Response, string, string, error) {
-	translated, model, err := translateChatCompletionsToResponses(req.Body, req.ModelID)
+func (d *Driver) doResponsesRequest(ctx context.Context, req protocol.HTTPRequest) (*http.Response, string, error) {
+	sanitized, err := sanitizeSIWCResponsesRequest(req.Body, req.ModelID)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
 	acct, err := d.ensureActiveAccount(ctx, req.Instance.InstanceDataDir, false)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
-	resp, err := d.sendResponsesHTTP(ctx, translated, acct.AccessToken)
+	resp, err := d.sendResponsesHTTP(ctx, sanitized, acct.AccessToken)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 		_ = resp.Body.Close()
 		refreshed, rErr := d.ensureActiveAccount(ctx, req.Instance.InstanceDataDir, true)
 		if rErr != nil {
-			return nil, "", "", rErr
+			return nil, "", rErr
 		}
-		resp, err = d.sendResponsesHTTP(ctx, translated, refreshed.AccessToken)
+		resp, err = d.sendResponsesHTTP(ctx, sanitized, refreshed.AccessToken)
 		if err != nil {
-			return nil, "", "", err
+			return nil, "", err
 		}
 		acct = refreshed
 	}
-	return resp, model, acct.displayLabel(), nil
+	return resp, acct.displayLabel(), nil
 }
 
 func (d *Driver) sendResponsesHTTP(ctx context.Context, body []byte, accessToken string) (*http.Response, error) {

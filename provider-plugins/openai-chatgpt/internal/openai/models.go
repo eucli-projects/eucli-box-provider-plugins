@@ -13,8 +13,8 @@ import (
 )
 
 const (
-	maxModelsResponseBytes = 4 * 1024 * 1024
-	protocolOpenAI         = "openai"
+	maxModelsResponseBytes  = 4 * 1024 * 1024
+	protocolOpenAIResponses = "openai_responses"
 )
 
 type rawSIWCModelsResponse struct {
@@ -35,8 +35,10 @@ type rawSIWCReasoningOption struct {
 }
 
 type rawDataModel struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID                       string                   `json:"id"`
+	Name                     string                   `json:"name"`
+	DefaultReasoningLevel    string                   `json:"default_reasoning_level"`
+	SupportedReasoningLevels []rawSIWCReasoningOption `json:"supported_reasoning_levels"`
 }
 
 func (d *Driver) listModelsWithActiveAccount(ctx context.Context, inst protocol.InstanceContext) ([]protocol.ModelEntry, error) {
@@ -57,6 +59,7 @@ func (d *Driver) listModelsWithActiveAccount(ctx context.Context, inst protocol.
 		if err != nil {
 			return nil, err
 		}
+		acct = refreshed
 	}
 	if status < 200 || status >= 300 {
 		return nil, fmt.Errorf("%s", formatOpenAIHTTPError(status, raw, acct.displayLabel()))
@@ -107,14 +110,7 @@ func parseSIWCModels(raw []byte) ([]protocol.ModelEntry, error) {
 			continue
 		}
 		seen[id] = struct{}{}
-		entry := protocol.ModelEntry{
-			ID:                     id,
-			Name:                   firstNonEmpty(item.DisplayName, id),
-			Protocol:               protocolOpenAI,
-			SupportsReasoning:      len(item.SupportedReasoningLevels) > 0 || strings.TrimSpace(item.DefaultReasoningLevel) != "",
-			DefaultReasoningEffort: normalizeModelReasoningDefault(item.DefaultReasoningLevel),
-		}
-		out = append(out, entry)
+		out = append(out, buildSIWCModelEntry(id, item.DisplayName, item.DefaultReasoningLevel, len(item.SupportedReasoningLevels) > 0))
 	}
 
 	if len(out) == 0 {
@@ -127,11 +123,7 @@ func parseSIWCModels(raw []byte) ([]protocol.ModelEntry, error) {
 				continue
 			}
 			seen[id] = struct{}{}
-			out = append(out, protocol.ModelEntry{
-				ID:       id,
-				Name:     firstNonEmpty(item.Name, id),
-				Protocol: protocolOpenAI,
-			})
+			out = append(out, buildSIWCModelEntry(id, item.Name, item.DefaultReasoningLevel, len(item.SupportedReasoningLevels) > 0))
 		}
 	}
 
@@ -141,11 +133,41 @@ func parseSIWCModels(raw []byte) ([]protocol.ModelEntry, error) {
 	return out, nil
 }
 
+func buildSIWCModelEntry(id string, displayName string, defaultLevel string, hasExplicitLevels bool) protocol.ModelEntry {
+	supportsReasoning := hasExplicitLevels || strings.TrimSpace(defaultLevel) != "" || inferReasoningModelID(id)
+	defaultEffort := normalizeModelReasoningDefault(defaultLevel)
+	if supportsReasoning && defaultEffort == "" {
+		defaultEffort = "auto"
+	}
+	return protocol.ModelEntry{
+		ID:                     id,
+		Name:                   firstNonEmpty(displayName, id),
+		Protocol:               protocolOpenAIResponses,
+		SupportsReasoning:      supportsReasoning,
+		DefaultReasoningEffort: defaultEffort,
+	}
+}
+
+// inferReasoningModelID 在 OpenAI /v1/models 未显式下发 supported_reasoning_levels 字段时，
+// 按官方模型家族标识识别具备原生思考能力的模型（GPT-5+/GPT-6+/o 系列/Codex），
+// 缺省档位设为 auto（不强行下发 reasoning_effort，由模型原生默认控制；用户可手动选档）。
+func inferReasoningModelID(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	for _, prefix := range []string{"gpt-5", "gpt-6", "gpt-7", "o1", "o3", "o4", "codex"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return strings.Contains(lower, "codex") || strings.Contains(lower, "reasoning")
+}
+
 func normalizeModelReasoningDefault(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "low", "medium", "high":
 		return strings.ToLower(strings.TrimSpace(raw))
-	case "xhigh", "max":
+	case "xhigh":
+		return "xhigh"
+	case "max":
 		return "max"
 	default:
 		return ""

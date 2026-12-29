@@ -25,7 +25,7 @@ func main() {
 	})
 	if err := protocol.Serve(protocol.ServeOptions{
 		PluginID:  pluginID,
-		Protocols: []string{"openai"},
+		Protocols: []string{"openai_responses"},
 		Driver:    driver,
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, err)
