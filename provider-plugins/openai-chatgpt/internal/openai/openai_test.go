@@ -205,8 +205,8 @@ func (e *mockSIWCEnv) handleModels(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"models": []map[string]any{
 			{
-				"slug":                       "gpt-5.4",
-				"display_name":               "GPT-5.4",
+				"slug":                       "gpt-6.3-astra",
+				"display_name":               "GPT-6.3 Astra",
 				"visibility":                 "list",
 				"default_reasoning_level":    "medium",
 				"supported_reasoning_levels": []map[string]any{{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}},
@@ -217,8 +217,8 @@ func (e *mockSIWCEnv) handleModels(w http.ResponseWriter, r *http.Request) {
 				"visibility":   "hide",
 			},
 			{
-				"slug":         "gpt-5.3-codex",
-				"display_name": "GPT-5.3 Codex",
+				"slug":         "gpt-5.6-luna",
+				"display_name": "gpt-5.6-luna",
 				"visibility":   "list",
 			},
 		},
@@ -257,7 +257,7 @@ func (e *mockSIWCEnv) handleResponses(w http.ResponseWriter, r *http.Request) {
 func sampleResponsesSSE() string {
 	return strings.Join([]string{
 		`event: response.created`,
-		`data: {"type":"response.created","response":{"id":"resp_test_1","model":"gpt-5.4"}}`,
+		`data: {"type":"response.created","response":{"id":"resp_test_1","model":"gpt-6.3-astra"}}`,
 		``,
 		`event: response.reasoning_summary_text.delta`,
 		`data: {"type":"response.reasoning_summary_text.delta","delta":"先分析问题"}`,
@@ -266,19 +266,10 @@ func sampleResponsesSSE() string {
 		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":"enc_blob_123"}}`,
 		``,
 		`event: response.output_text.delta`,
-		`data: {"type":"response.output_text.delta","delta":"你好，"}`,
-		``,
-		`event: response.output_text.delta`,
-		`data: {"type":"response.output_text.delta","delta":"世界！"}`,
-		``,
-		`event: response.output_item.added`,
-		`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_item_1","type":"function_call","call_id":"call_weather_1","name":"get_weather"}}`,
-		``,
-		`event: response.function_call_arguments.delta`,
-		`data: {"type":"response.function_call_arguments.delta","item_id":"fc_item_1","output_index":1,"delta":"{\"city\":\"Tokyo\"}"}`,
+		`data: {"type":"response.output_text.delta","delta":"你好，世界！"}`,
 		``,
 		`event: response.completed`,
-		`data: {"type":"response.completed","response":{"id":"resp_test_1","model":"gpt-5.4","usage":{"input_tokens":120,"output_tokens":45,"total_tokens":165,"input_tokens_details":{"cached_tokens":80}}}}`,
+		`data: {"type":"response.completed","response":{"id":"resp_test_1","object":"response","model":"gpt-6.3-astra","output":[{"type":"reasoning","encrypted_content":"enc_blob_123","summary":[{"type":"summary_text","text":"先分析问题"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"你好，世界！"}]}],"usage":{"input_tokens":12000,"output_tokens":45,"total_tokens":12045,"input_tokens_details":{"cached_tokens":11400}}}}`,
 		``,
 	}, "\n") + "\n"
 }
@@ -416,13 +407,15 @@ func TestMultiAccountLoginSwitchAndLogout(t *testing.T) {
 		t.Fatalf("expected deduplicated update for Account A, got %+v", resA2)
 	}
 
-	// 4. ListModels 使用当前生效账号 A，并过滤 visibility=list。
+	// 4. ListModels 使用当前生效账号 A，返回 openai_responses 协议并正确识别思考能力。
 	ctx := context.Background()
 	models, err := driver.ListModels(ctx, inst)
 	if err != nil {
 		t.Fatalf("ListModels: %v", err)
 	}
-	if len(models) != 2 || models[0].ID != "gpt-5.3-codex" || models[1].ID != "gpt-5.4" || !models[1].SupportsReasoning || models[1].DefaultReasoningEffort != "medium" {
+	if len(models) != 2 ||
+		models[0].ID != "gpt-5.6-luna" || models[0].Protocol != protocolOpenAIResponses || !models[0].SupportsReasoning || models[0].DefaultReasoningEffort != "auto" ||
+		models[1].ID != "gpt-6.3-astra" || models[1].Protocol != protocolOpenAIResponses || !models[1].SupportsReasoning || models[1].DefaultReasoningEffort != "medium" {
 		t.Fatalf("unexpected models: %+v", models)
 	}
 	env.mu.Lock()
@@ -442,8 +435,9 @@ func TestMultiAccountLoginSwitchAndLogout(t *testing.T) {
 	}
 	httpResp, err := driver.ExecuteHTTP(ctx, protocol.HTTPRequest{
 		Instance: inst,
-		ModelID:  "gpt-5.4",
-		Body:     []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`),
+		ModelID:  "gpt-6.3-astra",
+		Protocol: protocolOpenAIResponses,
+		Body:     []byte(`{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`),
 	})
 	if err != nil || httpResp.StatusCode != http.StatusOK {
 		t.Fatalf("ExecuteHTTP with Account B failed: status=%d err=%v body=%s", httpResp.StatusCode, err, string(httpResp.Body))
@@ -467,8 +461,9 @@ func TestMultiAccountLoginSwitchAndLogout(t *testing.T) {
 	}
 	if _, err := driver.ExecuteHTTP(ctx, protocol.HTTPRequest{
 		Instance: inst,
-		ModelID:  "gpt-5.4",
-		Body:     []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`),
+		ModelID:  "gpt-6.3-astra",
+		Protocol: protocolOpenAIResponses,
+		Body:     []byte(`{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`),
 	}); err == nil || !strings.Contains(err.Error(), "手动") {
 		t.Fatalf("expected explicit manual-select error when active account is cleared, got %v", err)
 	}
@@ -513,8 +508,9 @@ func TestActiveAccountLimitExceededNeverRotates(t *testing.T) {
 
 	resp, err := driver.ExecuteHTTP(context.Background(), protocol.HTTPRequest{
 		Instance: inst,
-		ModelID:  "gpt-5.4",
-		Body:     []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`),
+		ModelID:  "gpt-6.3-astra",
+		Protocol: protocolOpenAIResponses,
+		Body:     []byte(`{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`),
 	})
 	if err != nil {
 		t.Fatalf("ExecuteHTTP error: %v", err)
@@ -611,8 +607,9 @@ func TestConcurrentSingleflightRefreshAndTerminalReauth(t *testing.T) {
 
 	_, err := driver.ExecuteHTTP(context.Background(), protocol.HTTPRequest{
 		Instance: inst,
-		ModelID:  "gpt-5.4",
-		Body:     []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"ping"}]}`),
+		ModelID:  "gpt-6.3-astra",
+		Protocol: protocolOpenAIResponses,
+		Body:     []byte(`{"model":"gpt-6.3-astra","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"ping"}]}]}`),
 	})
 	if err == nil {
 		t.Fatalf("expected error on terminal refresh failure")
@@ -645,7 +642,7 @@ func (r *recordingStreamWriter) SendChunk(data []byte) error {
 	return nil
 }
 
-func TestRequestTranslationAndStreamingAndNonStreamCollapse(t *testing.T) {
+func TestNativeResponsesPassthroughAndSanitization(t *testing.T) {
 	env := newMockSIWCEnv(t)
 	driver := NewDriver(Options{
 		IssuerURL:  env.server.URL,
@@ -659,43 +656,36 @@ func TestRequestTranslationAndStreamingAndNonStreamCollapse(t *testing.T) {
 		sub: "sub-sa", email: "sa@example.com", name: "StreamA", accessToken: "tok-stream", refreshToken: "rt-stream",
 	})
 
-	chatReqBody := `{
-		"model": "gpt-5.4",
-		"stream": true,
+	nativeResponsesBody := `{
+		"model": "gpt-6.3-astra",
+		"stream": false,
+		"store": true,
+		"prompt_cache_key": "sess-real-001",
 		"temperature": 0.7,
 		"top_p": 0.9,
-		"max_tokens": 1024,
-		"stop": ["END"],
-		"stream_options": {"include_usage": true},
+		"max_output_tokens": 1024,
 		"metadata": {"trace": "1"},
 		"user": "u1",
-		"reasoning_effort": "max",
-		"messages": [
-			{"role": "system", "content": "sys prompt"},
-			{"role": "developer", "content": "dev prompt"},
-			{"role": "user", "content": [
-				{"type": "text", "text": "看图说话"},
-				{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "high"}}
-			]},
-			{
-				"role": "assistant",
-				"content": "思考结果",
-				"reasoning_content": "先前摘要",
-				"reasoning": {"encrypted_content": "prev_enc_blob"},
-				"tool_calls": [{"id": "call_prev", "type": "function", "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}}]
-			},
-			{"role": "tool", "tool_call_id": "call_prev", "content": "ok"}
+		"reasoning": {"effort": "xhigh", "summary": "auto"},
+		"include": ["reasoning.encrypted_content"],
+		"input": [
+			{"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "系统人设"}]},
+			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "你好"}]}
 		],
-		"tools": [{"type": "function", "function": {"name": "get_weather", "description": "desc", "parameters": {"type": "object"}}}],
-		"tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+		"tools": [
+			{"type": "function", "name": "get_weather", "description": "desc", "parameters": {"type": "object"}},
+			{"type": "file_search"}
+		],
+		"tool_choice": {"type": "function", "name": "get_weather"}
 	}`
 
 	sw := &recordingStreamWriter{}
 	if err := driver.ExecuteHTTPStream(context.Background(), protocol.HTTPRequest{
 		Instance: inst,
-		ModelID:  "gpt-5.4",
+		ModelID:  "gpt-6.3-astra",
+		Protocol: protocolOpenAIResponses,
 		Stream:   true,
-		Body:     []byte(chatReqBody),
+		Body:     []byte(nativeResponsesBody),
 	}, sw); err != nil {
 		t.Fatalf("ExecuteHTTPStream: %v", err)
 	}
@@ -703,89 +693,58 @@ func TestRequestTranslationAndStreamingAndNonStreamCollapse(t *testing.T) {
 		t.Fatalf("expected 200 head, got %d", sw.statusCode)
 	}
 
-	// 校验发往 /v1/responses 的请求体完全符合 SIWC 规范。
+	// 校验发往 /v1/responses 的请求体原样保留原生 Responses 字段（prompt_cache_key、前置 developer、reasoning），仅剥离 SIWC 禁止项。
 	env.mu.Lock()
 	sentBody := env.lastResponsesBody
 	env.mu.Unlock()
-	if sentBody["store"] != false || sentBody["stream"] != true {
-		t.Fatalf("store=false & stream=true must be enforced: %+v", sentBody)
+	if sentBody["store"] != false || sentBody["stream"] != true || sentBody["prompt_cache_key"] != "sess-real-001" {
+		t.Fatalf("unexpected store/stream/prompt_cache_key: %+v", sentBody)
 	}
-	if sentBody["instructions"] != "sys prompt\n\ndev prompt" {
-		t.Fatalf("unexpected instructions: %+v", sentBody["instructions"])
-	}
-	for _, forbidden := range []string{"temperature", "top_p", "max_tokens", "max_output_tokens", "stop", "stream_options", "metadata", "user"} {
+	for _, forbidden := range []string{"temperature", "top_p", "max_output_tokens", "metadata", "user", "instructions"} {
 		if _, exists := sentBody[forbidden]; exists {
 			t.Fatalf("forbidden SIWC field %q leaked into /v1/responses request", forbidden)
 		}
 	}
-	reasoningObj, _ := sentBody["reasoning"].(map[string]any)
-	if reasoningObj["effort"] != "xhigh" || reasoningObj["summary"] != "auto" {
-		t.Fatalf("unexpected reasoning config: %+v", sentBody["reasoning"])
+	toolsList, _ := sentBody["tools"].([]any)
+	if len(toolsList) != 1 {
+		t.Fatalf("expected hosted tool file_search stripped leaving 1 function tool, got %+v", sentBody["tools"])
 	}
-	toolChoiceObj, _ := sentBody["tool_choice"].(map[string]any)
-	if toolChoiceObj["type"] != "function" || toolChoiceObj["name"] != "get_weather" {
-		t.Fatalf("unexpected flattened tool_choice: %+v", sentBody["tool_choice"])
+	inputList, _ := sentBody["input"].([]any)
+	firstItem, _ := inputList[0].(map[string]any)
+	if firstItem["role"] != "developer" {
+		t.Fatalf("expected leading developer message preserved, got %+v", firstItem)
 	}
 
-	// 校验流式 SSE 输出包含推理、加密体、正文、工具调用、用量与 [DONE]。
+	// 校验流式输出是原汁原味的 OpenAI Responses SSE（零 Chat Completions 改写）。
 	var fullSSE strings.Builder
 	for _, c := range sw.chunks {
 		fullSSE.Write(c)
 	}
-	sseStr := fullSSE.String()
-	for _, want := range []string{
-		`"reasoning_content":"先分析问题"`,
-		`"encrypted_content":"enc_blob_123"`,
-		`"content":"你好，"`,
-		`"content":"世界！"`,
-		`"name":"get_weather"`,
-		`"cached_tokens":80`,
-		`data: [DONE]`,
-	} {
-		if !strings.Contains(sseStr, want) {
-			t.Fatalf("SSE output missing %s:\n%s", want, sseStr)
-		}
+	if fullSSE.String() != sampleResponsesSSE() {
+		t.Fatalf("expected raw Responses SSE passthrough:\ngot:\n%s\nwant:\n%s", fullSSE.String(), sampleResponsesSSE())
 	}
 
-	// 校验非流式折叠 JSON。
+	// 校验非流式调用直接返回 response.completed 里的原生 Responses JSON（非 Chat Completions）。
 	nonStream, err := driver.ExecuteHTTP(context.Background(), protocol.HTTPRequest{
 		Instance: inst,
-		ModelID:  "gpt-5.4",
-		Body:     []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`),
+		ModelID:  "gpt-6.3-astra",
+		Protocol: protocolOpenAIResponses,
+		Body:     []byte(nativeResponsesBody),
 	})
 	if err != nil || nonStream.StatusCode != http.StatusOK {
 		t.Fatalf("ExecuteHTTP non-stream failed: status=%d err=%v", nonStream.StatusCode, err)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal(nonStream.Body, &parsed); err != nil {
-		t.Fatalf("unmarshal collapsed JSON: %v", err)
+		t.Fatalf("unmarshal Responses JSON: %v", err)
 	}
-	choices := parsed["choices"].([]any)
-	choice0 := choices[0].(map[string]any)
-	msg := choice0["message"].(map[string]any)
-	if msg["content"] != "你好，世界！" || msg["reasoning_content"] != "先分析问题" || choice0["finish_reason"] != "tool_calls" {
-		t.Fatalf("unexpected collapsed message: %+v", choice0)
+	if parsed["id"] != "resp_test_1" || parsed["object"] != "response" {
+		t.Fatalf("expected native Responses object, got %+v", parsed)
 	}
-
-	// 校验流内失败事件（response.failed）发出 error 帧且不伪造 [DONE]。
-	env.mu.Lock()
-	env.responsesBodyByAuth["Bearer tok-stream"] = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"cap\"}}}\n\n"
-	env.mu.Unlock()
-	swFail := &recordingStreamWriter{}
-	if err := driver.ExecuteHTTPStream(context.Background(), protocol.HTTPRequest{
-		Instance: inst,
-		ModelID:  "gpt-5.4",
-		Stream:   true,
-		Body:     []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}]}`),
-	}, swFail); err != nil {
-		t.Fatalf("ExecuteHTTPStream on failed event: %v", err)
-	}
-	var failSSE strings.Builder
-	for _, c := range swFail.chunks {
-		failSSE.Write(c)
-	}
-	if !strings.Contains(failSSE.String(), `"error"`) || strings.Contains(failSSE.String(), `[DONE]`) {
-		t.Fatalf("expected stream error frame without [DONE], got:\n%s", failSSE.String())
+	usageObj, _ := parsed["usage"].(map[string]any)
+	detailsObj, _ := usageObj["input_tokens_details"].(map[string]any)
+	if detailsObj["cached_tokens"] != float64(11400) {
+		t.Fatalf("expected cached_tokens=11400 preserved natively, got %+v", usageObj)
 	}
 }
 
@@ -815,7 +774,7 @@ func TestProtocolServeEndToEnd(t *testing.T) {
 	go func() {
 		err := protocol.ServeStreams(inR, outW, protocol.ServeOptions{
 			PluginID:  "openai-chatgpt",
-			Protocols: []string{"openai"},
+			Protocols: []string{"openai_responses"},
 			Driver:    driver,
 		})
 		_ = outW.Close()

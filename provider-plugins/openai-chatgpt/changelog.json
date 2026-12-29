@@ -2,13 +2,20 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "version": "0.2.0",
+      "date": "2026-12-29",
+      "changes": [
+        "切入 eucli-box 原生 openai_responses 一等公民协议并移除黑盒 Chat Completions 双向翻译层：原生直通前置开发者系统提示词、会话级 prompt_cache_key、加密思考块与原始 Responses SSE 流，彻底解决 GPT-6.2/6.3 提示词缓存不命中问题",
+        "补齐 OpenAI 模型思考能力识别（兼容官方 /v1/models 显式档位字段及 GPT-5+/GPT-6+/o 系列/Codex 家族自动识别）"
+      ]
+    },
+    {
       "version": "0.1.0",
       "date": "2026-12-29",
       "changes": [
-        "首次发布：OpenAI ChatGPT 官方订阅供应商插件（原生 Go 单文件，零外部运行时依赖）。",
-        "完整实现 OpenAI 官方 Sign in with ChatGPT 动态客户端注册（OAuth 2.0 + PKCE + OIDC JWKS RS256 验签）、本地回环回调、Windows DPAPI 加密存储与按账号单飞令牌刷新。",
-        "支持在同一供应商实例中同时保存多个已登录 ChatGPT 账号、手动切换当前生效账号以及单号/全部退出注销（严格不做自动轮询）。",
-        "内置 OpenAI Chat Completions ↔ OpenAI Responses API（强制 stream: true / store: false）实时双向协议转换，支持模型自动发现、多轮工具调用、视觉输入、思维链摘要与加密思考态透传。"
+        "首次发布 OpenAI ChatGPT 官方订阅供应商插件：基于 OpenAI 官方 Sign in with ChatGPT（OAuth 2.0 + PKCE + 动态客户端注册 + OIDC JWKS RS256 验签）",
+        "支持单供应商实例内保存多个已登录 ChatGPT 账号并手动切换当前生效账号、单账号退出与全部退出（绝不做自动轮询或跨号故障转移）",
+        "支持 Windows DPAPI 加密持久化、并发安全单飞令牌刷新、自动同步可用模型以及 Chat Completions 与 Responses API 全功能流式/非流式转换"
       ]
     }
   ]
