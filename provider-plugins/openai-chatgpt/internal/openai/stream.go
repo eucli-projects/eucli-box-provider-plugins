@@ -133,8 +133,8 @@ func (t *responsesStreamTranslator) handleEvent(eventName string, data string) e
 	if trimmed == "" || trimmed == "[DONE]" {
 		return nil
 	}
-	var payload map[string]any
-	if json.Unmarshal([]byte(trimmed), &payload) != nil {
+	payload, ok := decodeJSONObject(trimmed)
+	if !ok {
 		return nil
 	}
 	evtType := firstNonEmpty(strOf(payload["type"]), strings.TrimSpace(eventName))
@@ -539,6 +539,14 @@ func collapseResponsesToChatJSON(body io.Reader, model string, now time.Time) ([
 		return nil, err
 	}
 	return translator.buildCompleteJSON()
+}
+
+func decodeJSONObject(raw string) (map[string]any, bool) {
+	var obj map[string]any
+	if json.Unmarshal([]byte(raw), &obj) != nil {
+		return nil, false
+	}
+	return obj, true
 }
 
 func intOf(v any) int {
