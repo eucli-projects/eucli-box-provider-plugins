@@ -10,6 +10,7 @@ on:
         options:
           - opencode-zen-free
           - workbuddy
+          - openai-chatgpt
       dry_run:
         description: 'Build, verify, and preview index without mutating GitHub'
         type: boolean

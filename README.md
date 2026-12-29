@@ -22,6 +22,7 @@
 | --- | --- | --- |
 | [opencode-zen-free](provider-plugins/opencode-zen-free/README.md) | OpenCode Zen 免费模型聚合插件（免登录、自动同步免费模型与工具名双向映射） | 修改免费模型同步、请求头构造或流式协议转换时 |
 | [workbuddy](provider-plugins/workbuddy/README.md) | WorkBuddy 多账号多模型插件（支持国内版/国际版、浏览器登录与 API Key、双协议自适应） | 修改 WorkBuddy 认证续期、双协议路由或免费模型筛选时 |
+| [openai-chatgpt](provider-plugins/openai-chatgpt/README.md) | OpenAI 官方 ChatGPT 订阅插件（Sign in with ChatGPT 多账号保存与手动切换、Responses 流式转换） | 修改 OpenAI 官方订阅 OAuth 认证、多账号切换或 Responses 协议适配时 |
 
 ### 二、开发与治理支撑底座（[开发工具总索引](.dev-tools/README.md)）
 

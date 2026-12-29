@@ -160,4 +160,5 @@ jobs:
           mkdir -p "$out_dir"
           go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "$out_dir/opencode-zen-free${ext}" ./provider-plugins/opencode-zen-free/cmd/opencode-zen-free
           go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "$out_dir/workbuddy${ext}" ./provider-plugins/workbuddy/cmd/workbuddy
+          go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "$out_dir/openai-chatgpt${ext}" ./provider-plugins/openai-chatgpt/cmd/openai-chatgpt
           ls -lh "$out_dir"
