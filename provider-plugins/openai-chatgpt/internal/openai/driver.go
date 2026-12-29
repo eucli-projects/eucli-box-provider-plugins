@@ -354,15 +354,16 @@ func (d *Driver) ExecuteHTTPStream(ctx context.Context, req protocol.HTTPRequest
 // doResponsesRequest 只使用当前手动选中的生效账号；401 时仅对当前账号刷新一次令牌并重试一次，
 // 遇到 429 额度耗尽或权限异常直接返回，绝不静默切换到其他已保存账号。
 func (d *Driver) doResponsesRequest(ctx context.Context, req protocol.HTTPRequest) (*http.Response, string, error) {
-	sanitized, err := sanitizeSIWCResponsesRequest(req.Body, req.ModelID)
+	sanitized, cacheKey, err := sanitizeSIWCResponsesRequest(req.Body, req.ModelID)
 	if err != nil {
 		return nil, "", err
 	}
+	sessionID, threadID := resolveSIWCSessionHeaders(req.Headers, cacheKey)
 	acct, err := d.ensureActiveAccount(ctx, req.Instance.InstanceDataDir, false)
 	if err != nil {
 		return nil, "", err
 	}
-	resp, err := d.sendResponsesHTTP(ctx, sanitized, acct.AccessToken)
+	resp, err := d.sendResponsesHTTP(ctx, sanitized, acct.AccessToken, sessionID, threadID)
 	if err != nil {
 		return nil, "", err
 	}
@@ -373,7 +374,7 @@ func (d *Driver) doResponsesRequest(ctx context.Context, req protocol.HTTPReques
 		if rErr != nil {
 			return nil, "", rErr
 		}
-		resp, err = d.sendResponsesHTTP(ctx, sanitized, refreshed.AccessToken)
+		resp, err = d.sendResponsesHTTP(ctx, sanitized, refreshed.AccessToken, sessionID, threadID)
 		if err != nil {
 			return nil, "", err
 		}
@@ -382,7 +383,7 @@ func (d *Driver) doResponsesRequest(ctx context.Context, req protocol.HTTPReques
 	return resp, acct.displayLabel(), nil
 }
 
-func (d *Driver) sendResponsesHTTP(ctx context.Context, body []byte, accessToken string) (*http.Response, error) {
+func (d *Driver) sendResponsesHTTP(ctx context.Context, body []byte, accessToken string, sessionID string, threadID string) (*http.Response, error) {
 	endpoint := strings.TrimRight(d.apiBaseURL, "/") + "/responses"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
@@ -391,6 +392,12 @@ func (d *Driver) sendResponsesHTTP(ctx context.Context, body []byte, accessToken
 	httpReq.Header.Set("Authorization", "Bearer "+accessToken)
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
+	if sessionID != "" {
+		httpReq.Header.Set("Session-Id", sessionID)
+	}
+	if threadID != "" {
+		httpReq.Header.Set("Thread-Id", threadID)
+	}
 	return d.client.Do(httpReq)
 }
 

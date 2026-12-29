@@ -693,12 +693,20 @@ func TestNativeResponsesPassthroughAndSanitization(t *testing.T) {
 		t.Fatalf("expected 200 head, got %d", sw.statusCode)
 	}
 
-	// 校验发往 /v1/responses 的请求体原样保留原生 Responses 字段（prompt_cache_key、前置 developer、reasoning），仅剥离 SIWC 禁止项。
+	// 校验发往 /v1/responses 的请求体原样保留原生 Responses 字段（prompt_cache_key、前置 developer、reasoning），仅剥离 SIWC 禁止项，
+	// 且同步通过 Session-Id / Thread-Id 请求头透传会话缓存键，供 OpenAI ChatGPT 后端命中前缀缓存。
 	env.mu.Lock()
 	sentBody := env.lastResponsesBody
+	sentHeaders := env.lastResponsesHeaders.Clone()
 	env.mu.Unlock()
 	if sentBody["store"] != false || sentBody["stream"] != true || sentBody["prompt_cache_key"] != "sess-real-001" {
 		t.Fatalf("unexpected store/stream/prompt_cache_key: %+v", sentBody)
+	}
+	if sentHeaders.Get("Session-Id") != "sess-real-001" || sentHeaders.Get("Thread-Id") != "sess-real-001" {
+		t.Fatalf("expected Session-Id & Thread-Id headers equal to prompt_cache_key, got %v", sentHeaders)
+	}
+	if sentHeaders.Get("session_id") != "" || sentHeaders.Get("conversation_id") != "" {
+		t.Fatalf("legacy underscored session headers must not be sent, got %v", sentHeaders)
 	}
 	for _, forbidden := range []string{"temperature", "top_p", "max_output_tokens", "metadata", "user", "instructions"} {
 		if _, exists := sentBody[forbidden]; exists {
@@ -745,6 +753,78 @@ func TestNativeResponsesPassthroughAndSanitization(t *testing.T) {
 	detailsObj, _ := usageObj["input_tokens_details"].(map[string]any)
 	if detailsObj["cached_tokens"] != float64(11400) {
 		t.Fatalf("expected cached_tokens=11400 preserved natively, got %+v", usageObj)
+	}
+}
+
+func TestSIWCSessionHeadersPropagationAndPrefixFallback(t *testing.T) {
+	env := newMockSIWCEnv(t)
+	driver := NewDriver(Options{
+		IssuerURL:  env.server.URL,
+		APIBaseURL: env.server.URL + "/v1",
+		HTTPClient: env.server.Client(),
+	})
+	defer driver.Close()
+
+	inst := protocol.InstanceContext{InstanceID: "p-cache-hdr", InstanceDataDir: t.TempDir()}
+	_, _ = completeBrowserLoginForTest(t, driver, env, inst, "cache-a", "oaiapp_ca", mockUser{
+		sub: "sub-ca", email: "ca@example.com", name: "CacheA", accessToken: "tok-cache", refreshToken: "rt-cache",
+	})
+
+	// 1. 宿主显式传入 Session-Id / Thread-Id（并混入旧版带下划线头）时：优先透传规范连字符头并剥离下划线头。
+	const explicitUUID = "00000000-0000-4000-8000-000000000001"
+	_, err := driver.ExecuteHTTP(context.Background(), protocol.HTTPRequest{
+		Instance: inst,
+		ModelID:  "gpt-6.3-astra",
+		Protocol: protocolOpenAIResponses,
+		Headers: map[string]string{
+			"Session-Id":      explicitUUID,
+			"Thread-Id":       explicitUUID,
+			"session_id":      "legacy-underscore",
+			"conversation_id": "legacy-conv",
+		},
+		Body: []byte(`{"model":"gpt-6.3-astra","prompt_cache_key":"` + explicitUUID + `","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`),
+	})
+	if err != nil {
+		t.Fatalf("ExecuteHTTP explicit headers: %v", err)
+	}
+	env.mu.Lock()
+	h1 := env.lastResponsesHeaders.Clone()
+	env.mu.Unlock()
+	if h1.Get("Session-Id") != explicitUUID || h1.Get("Thread-Id") != explicitUUID {
+		t.Fatalf("expected explicit Session-Id/Thread-Id forwarded, got %v", h1)
+	}
+	if h1.Get("session_id") != "" || h1.Get("conversation_id") != "" {
+		t.Fatalf("legacy underscored headers leaked: %v", h1)
+	}
+
+	// 2. 上游既未带 prompt_cache_key 也未带会话头时：按开场前缀派生跨轮一致的 UUID，同时写入正文与 Session-Id / Thread-Id。
+	turn1Body := `{"model":"gpt-6.3-astra","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"first turn"}]}]}`
+	turn2Body := `{"model":"gpt-6.3-astra","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"first turn"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"second turn"}]}]}`
+	if _, err := driver.ExecuteHTTP(context.Background(), protocol.HTTPRequest{
+		Instance: inst, ModelID: "gpt-6.3-astra", Protocol: protocolOpenAIResponses, Body: []byte(turn1Body),
+	}); err != nil {
+		t.Fatalf("turn1 ExecuteHTTP: %v", err)
+	}
+	env.mu.Lock()
+	k1, _ := env.lastResponsesBody["prompt_cache_key"].(string)
+	hdr1 := env.lastResponsesHeaders.Clone()
+	env.mu.Unlock()
+
+	if _, err := driver.ExecuteHTTP(context.Background(), protocol.HTTPRequest{
+		Instance: inst, ModelID: "gpt-6.3-astra", Protocol: protocolOpenAIResponses, Body: []byte(turn2Body),
+	}); err != nil {
+		t.Fatalf("turn2 ExecuteHTTP: %v", err)
+	}
+	env.mu.Lock()
+	k2, _ := env.lastResponsesBody["prompt_cache_key"].(string)
+	hdr2 := env.lastResponsesHeaders.Clone()
+	env.mu.Unlock()
+
+	if len(k1) != 36 || k1 != k2 {
+		t.Fatalf("expected identical derived 36-char UUID prompt_cache_key across turns, got %q vs %q", k1, k2)
+	}
+	if hdr1.Get("Session-Id") != k1 || hdr1.Get("Thread-Id") != k1 || hdr2.Get("Session-Id") != k2 || hdr2.Get("Thread-Id") != k2 {
+		t.Fatalf("expected matching Session-Id & Thread-Id across turns, got hdr1=%v hdr2=%v", hdr1, hdr2)
 	}
 }
 
