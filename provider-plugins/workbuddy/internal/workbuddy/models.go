@@ -327,8 +327,12 @@ func appendCustomModels(items []configModelItem, add func(string, *configModelIt
 	}
 }
 
+func canFetchRemoteConfig(acct *Account) bool {
+	return acct != nil && (acct.Source != "key" || remoteConfigAllowedForKey(acct.Access))
+}
+
 func (d *Driver) fetchLiveModels(ctx context.Context, site Site, acct *Account) ([]discoveredModel, error) {
-	if acct.Source == "key" && !remoteConfigAllowedForKey(acct.Access) {
+	if !canFetchRemoteConfig(acct) {
 		return builtinModelsForSite(site), nil
 	}
 	cfg, err := d.fetchRemoteConfig(ctx, site, acct)

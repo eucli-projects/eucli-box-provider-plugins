@@ -10,13 +10,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"eucli-box-provider-plugins/provider-plugins/workbuddy/internal/protocol"
 )
+
+const maxUpstreamErrorBytes = 4 * 1024 * 1024
 
 type Options struct {
 	ChinaEndpoint           string
@@ -26,6 +27,8 @@ type Options struct {
 	ControlAPITimeout       time.Duration
 	ModelConfigTimeout      time.Duration
 	EnterpriseModelsTimeout time.Duration
+	Now                     func() time.Time
+	RandIntn                func(int) int
 }
 
 type Driver struct {
@@ -36,8 +39,10 @@ type Driver struct {
 	controlAPITimeout       time.Duration
 	modelConfigTimeout      time.Duration
 	enterpriseModelsTimeout time.Duration
+	now                     func() time.Time
 	salt                    string
 	extras                  *extraStore
+	router                  *accountRouter
 
 	authMu      sync.Mutex
 	pendingAuth map[string]*pendingAuthSession
@@ -80,6 +85,10 @@ func NewDriver(opts Options) *Driver {
 	if enterpriseModelsTimeout <= 0 {
 		enterpriseModelsTimeout = defaultEnterpriseModelsTimeout
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &Driver{
 		china:                   china,
 		intl:                    intl,
@@ -88,8 +97,10 @@ func NewDriver(opts Options) *Driver {
 		controlAPITimeout:       controlAPITimeout,
 		modelConfigTimeout:      modelConfigTimeout,
 		enterpriseModelsTimeout: enterpriseModelsTimeout,
+		now:                     nowFn,
 		salt:                    randomHex16(),
 		extras:                  newExtraStore(),
+		router:                  newAccountRouter(opts.RandIntn),
 		pendingAuth:             map[string]*pendingAuthSession{},
 		aheadRetry:              map[string]aheadBackoff{},
 		instanceLocks:           map[string]*sync.Mutex{},
@@ -99,12 +110,22 @@ func NewDriver(opts Options) *Driver {
 
 func (d *Driver) Configure(_ string, _ map[string]any) {}
 
+func (d *Driver) Close() {
+	d.authMu.Lock()
+	clear(d.pendingAuth)
+	d.authMu.Unlock()
+}
+
 func (d *Driver) siteForInstance(inst protocol.InstanceContext) Site {
 	edition := strings.ToLower(strings.TrimSpace(strOf(inst.InstanceConfig["edition"])))
 	if edition == EditionIntl {
 		return d.intl
 	}
 	return d.china
+}
+
+func instanceRouterKey(inst protocol.InstanceContext) string {
+	return firstNonEmpty(inst.InstanceDataDir, inst.InstanceID, "default")
 }
 
 func instanceBool(cfg map[string]any, key string, fallback bool) bool {
@@ -129,7 +150,7 @@ func (d *Driver) startBrowserAuthOutcome(ctx context.Context, site Site, inst pr
 		AuthSessionID:   sess.ID,
 		MethodID:        "browser",
 		VerificationURL: sess.VerificationURL,
-		Instructions:    fmt.Sprintf("请在浏览器中登录 %s（支持个人号与企业/教育版账号），登录完成后将自动同步。", site.Name),
+		Instructions:    fmt.Sprintf("请在浏览器中登录 %s（支持个人号与企业/教育版账号，可重复添加多个账号参与轮询），登录完成后将自动同步。", site.Name),
 	}
 }
 
@@ -147,22 +168,29 @@ func (d *Driver) AuthStart(ctx context.Context, inst protocol.InstanceContext, m
 		if len(tail) > 8 {
 			tail = tail[len(tail)-8:]
 		}
-		acct := &Account{
+		acct := Account{
 			Source:       "key",
 			Edition:      site.Edition,
 			Access:       key,
 			UID:          "anonymous_" + tail,
 			AccountLabel: fmt.Sprintf("%s Key (…%s)", site.Name, tail),
 		}
-		if err := writeAccount(inst.InstanceDataDir, acct); err != nil {
+		mu := d.instanceLock(inst.InstanceDataDir)
+		mu.Lock()
+		defer mu.Unlock()
+		store, err := readAccountStore(inst.InstanceDataDir)
+		if err != nil {
 			return protocol.AuthResult{}, err
 		}
-		return protocol.AuthResult{
-			Status:        "completed",
-			MethodID:      "api_key",
-			Authenticated: true,
-			AccountLabel:  acct.AccountLabel,
-		}, nil
+		acctID := store.upsertAccount(acct)
+		if err := writeAccountStore(inst.InstanceDataDir, store); err != nil {
+			return protocol.AuthResult{}, err
+		}
+		instKey := instanceRouterKey(inst)
+		d.router.clearAccount(instKey, acctID)
+		d.clearAheadFailure(inst.InstanceDataDir + "|" + acctID)
+		now := d.now()
+		return store.buildAuthResult(site, "completed", "", "api_key", "", now, parseRoutingMode(inst.InstanceConfig), d.router.cooldownSnapshot(instKey, now)), nil
 	default:
 		return protocol.AuthResult{}, fmt.Errorf("unsupported auth method %q", methodID)
 	}
@@ -187,7 +215,7 @@ func (d *Driver) pollPendingToken(ctx context.Context, sess *pendingAuthSession,
 	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
 		return nil, &protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}
 	}
-	merged, err := mergeTokenPayload(&Account{Source: "browser", Edition: sess.Site.Edition}, data, time.Now())
+	merged, err := mergeTokenPayload(&Account{Source: "browser", Edition: sess.Site.Edition}, data, d.now())
 	if err != nil {
 		return nil, &protocol.AuthResult{Status: "pending", AuthSessionID: authSessionID, MethodID: "browser", VerificationURL: sess.VerificationURL}
 	}
@@ -204,7 +232,7 @@ func (d *Driver) AuthPoll(ctx context.Context, inst protocol.InstanceContext, au
 	if sess == nil {
 		return protocol.AuthResult{Status: "expired", AuthSessionID: authSessionID, Message: "登录会话不存在或已过期，请重新发起登录"}, nil
 	}
-	if time.Now().After(sess.Deadline) {
+	if d.now().After(sess.Deadline) {
 		d.authMu.Lock()
 		delete(d.pendingAuth, authSessionID)
 		d.authMu.Unlock()
@@ -249,78 +277,134 @@ func (d *Driver) AuthPoll(ctx context.Context, inst protocol.InstanceContext, au
 	acct.AccountLabel = firstNonEmpty(formatAccountLabel(who.Nickname, who.PhoneNumber, acct.UID, entID, entName), sess.Site.Name)
 
 	dataDir := firstNonEmpty(inst.InstanceDataDir, sess.InstanceDataDir)
-	if err := writeAccount(dataDir, acct); err != nil {
+	mu := d.instanceLock(dataDir)
+	mu.Lock()
+	store, err := readAccountStore(dataDir)
+	if err != nil {
+		mu.Unlock()
 		return protocol.AuthResult{}, err
 	}
+	acctID := store.upsertAccount(*acct)
+	if err := writeAccountStore(dataDir, store); err != nil {
+		mu.Unlock()
+		return protocol.AuthResult{}, err
+	}
+	mu.Unlock()
+
 	d.authMu.Lock()
 	delete(d.pendingAuth, authSessionID)
 	d.authMu.Unlock()
+	instKey := firstNonEmpty(dataDir, inst.InstanceID, sess.InstanceID, "default")
+	d.router.clearAccount(instKey, acctID)
+	d.clearAheadFailure(dataDir + "|" + acctID)
 
-	expiresStr := ""
-	if acct.ExpiresAt > 0 {
-		expiresStr = time.UnixMilli(acct.ExpiresAt).UTC().Format(time.RFC3339)
-	}
-	return protocol.AuthResult{
-		Status:        "completed",
-		AuthSessionID: authSessionID,
-		MethodID:      "browser",
-		Authenticated: true,
-		AccountLabel:  acct.AccountLabel,
-		ExpiresAt:     expiresStr,
-	}, nil
+	now := d.now()
+	return store.buildAuthResult(sess.Site, "completed", authSessionID, "browser", "", now, parseRoutingMode(inst.InstanceConfig), d.router.cooldownSnapshot(instKey, now)), nil
 }
 
 func (d *Driver) AuthStatus(_ context.Context, inst protocol.InstanceContext) (protocol.AuthResult, error) {
-	acct, err := readAccount(inst.InstanceDataDir)
+	site := d.siteForInstance(inst)
+	mu := d.instanceLock(inst.InstanceDataDir)
+	mu.Lock()
+	defer mu.Unlock()
+
+	store, err := readAccountStore(inst.InstanceDataDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return protocol.AuthResult{Authenticated: false}, nil
-		}
 		return protocol.AuthResult{Authenticated: false, Message: err.Error()}, nil
 	}
-	methodID := "browser"
-	if acct.Source == "key" {
-		methodID = "api_key"
-	}
-	expiresStr := ""
-	if acct.ExpiresAt > 0 {
-		expiresStr = time.UnixMilli(acct.ExpiresAt).UTC().Format(time.RFC3339)
-	}
-	needsReauth := acct.RevokedReason != "" || (acct.Source != "key" && acct.isStale(time.Now()) && !acct.refreshable(time.Now()))
-	msg := ""
-	if acct.RevokedReason != "" {
-		msg = "凭据已失效，请重新登录：" + acct.RevokedReason
-	}
-	return protocol.AuthResult{
-		Authenticated: !needsReauth,
-		AccountLabel:  acct.AccountLabel,
-		MethodID:      methodID,
-		ExpiresAt:     expiresStr,
-		NeedsReauth:   needsReauth,
-		Message:       msg,
-	}, nil
+	now := d.now()
+	instKey := instanceRouterKey(inst)
+	return store.buildAuthResult(site, "", "", "", "", now, parseRoutingMode(inst.InstanceConfig), d.router.cooldownSnapshot(instKey, now)), nil
 }
 
-func (d *Driver) AuthLogout(_ context.Context, inst protocol.InstanceContext) error {
-	d.authMu.Lock()
-	for sid, sess := range d.pendingAuth {
-		if sess.InstanceDataDir == inst.InstanceDataDir || sess.InstanceID == inst.InstanceID {
-			delete(d.pendingAuth, sid)
-		}
+func (d *Driver) AuthSelect(_ context.Context, inst protocol.InstanceContext, accountID string) (protocol.AuthResult, error) {
+	targetID := strings.TrimSpace(accountID)
+	if targetID == "" {
+		return protocol.AuthResult{}, fmt.Errorf("accountId is required")
 	}
-	d.authMu.Unlock()
-	return deleteAccount(inst.InstanceDataDir)
+	site := d.siteForInstance(inst)
+	mu := d.instanceLock(inst.InstanceDataDir)
+	mu.Lock()
+	defer mu.Unlock()
+
+	store, err := readAccountStore(inst.InstanceDataDir)
+	if err != nil {
+		return protocol.AuthResult{}, err
+	}
+	acct, idx := store.findAccount(targetID)
+	if idx < 0 || acct == nil {
+		return protocol.AuthResult{}, fmt.Errorf("未找到要切换的账号 (%s)", targetID)
+	}
+	store.ActiveAccountID = acct.ID
+	if err := writeAccountStore(inst.InstanceDataDir, store); err != nil {
+		return protocol.AuthResult{}, fmt.Errorf("保存首选账号失败：%w", err)
+	}
+	instKey := instanceRouterKey(inst)
+	d.router.clearAccount(instKey, acct.ID)
+	now := d.now()
+	msg := fmt.Sprintf("已将 %s 设为首选生效账号", acct.displayLabel(site))
+	return store.buildAuthResult(site, "completed", "", acct.methodID(), msg, now, parseRoutingMode(inst.InstanceConfig), d.router.cooldownSnapshot(instKey, now)), nil
+}
+
+func (d *Driver) AuthLogout(_ context.Context, inst protocol.InstanceContext, accountID string) (protocol.AuthResult, error) {
+	targetID := strings.TrimSpace(accountID)
+	site := d.siteForInstance(inst)
+	instKey := instanceRouterKey(inst)
+
+	mu := d.instanceLock(inst.InstanceDataDir)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if targetID == "" {
+		d.authMu.Lock()
+		for sid, sess := range d.pendingAuth {
+			if sess.InstanceDataDir == inst.InstanceDataDir || sess.InstanceID == inst.InstanceID {
+				delete(d.pendingAuth, sid)
+			}
+		}
+		d.authMu.Unlock()
+		d.router.clearInstance(instKey)
+		if err := deleteAccountStore(inst.InstanceDataDir); err != nil {
+			return protocol.AuthResult{}, err
+		}
+		return protocol.AuthResult{
+			Status:        "completed",
+			Authenticated: false,
+			Message:       "已退出全部已保存的 WorkBuddy 账号",
+		}, nil
+	}
+
+	store, err := readAccountStore(inst.InstanceDataDir)
+	if err != nil {
+		return protocol.AuthResult{}, err
+	}
+	now := d.now()
+	removed, ok := store.removeAccount(targetID, now)
+	if !ok {
+		return protocol.AuthResult{}, fmt.Errorf("未找到要退出的账号 (%s)", targetID)
+	}
+	d.router.clearAccount(instKey, removed.ID)
+	d.clearAheadFailure(inst.InstanceDataDir + "|" + removed.ID)
+	if len(store.Accounts) == 0 {
+		if err := deleteAccountStore(inst.InstanceDataDir); err != nil {
+			return protocol.AuthResult{}, err
+		}
+	} else if err := writeAccountStore(inst.InstanceDataDir, store); err != nil {
+		return protocol.AuthResult{}, err
+	}
+	msg := fmt.Sprintf("已退出账号：%s", removed.displayLabel(site))
+	return store.buildAuthResult(site, "completed", "", "", msg, now, parseRoutingMode(inst.InstanceConfig), d.router.cooldownSnapshot(instKey, now)), nil
 }
 
 // ---- Models ----
 
 func (d *Driver) cachedOrLiveModels(ctx context.Context, site Site, acct *Account, inst protocol.InstanceContext, force bool) ([]discoveredModel, error) {
-	cacheKey := inst.InstanceDataDir + "|" + site.Edition
+	cacheKey := inst.InstanceDataDir + "|" + site.Edition + "|" + acct.ID
 	if !force {
 		d.modelCacheMu.Lock()
 		c, ok := d.modelCache[cacheKey]
 		d.modelCacheMu.Unlock()
-		if ok && time.Since(c.fetchedAt) < 60*time.Second && len(c.models) > 0 {
+		if ok && d.now().Sub(c.fetchedAt) < 60*time.Second && len(c.models) > 0 {
 			return c.models, nil
 		}
 	}
@@ -329,7 +413,7 @@ func (d *Driver) cachedOrLiveModels(ctx context.Context, site Site, acct *Accoun
 		return nil, err
 	}
 	d.modelCacheMu.Lock()
-	d.modelCache[cacheKey] = cachedModels{models: models, fetchedAt: time.Now()}
+	d.modelCache[cacheKey] = cachedModels{models: models, fetchedAt: d.now()}
 	d.modelCacheMu.Unlock()
 	return models, nil
 }
@@ -337,18 +421,64 @@ func (d *Driver) cachedOrLiveModels(ctx context.Context, site Site, acct *Accoun
 func (d *Driver) ListModels(ctx context.Context, inst protocol.InstanceContext) ([]protocol.ModelEntry, error) {
 	site := d.siteForInstance(inst)
 	freeOnly := instanceBool(inst.InstanceConfig, "freeOnly", false)
-	acct, err := d.ensureFreshAccount(ctx, site, inst.InstanceDataDir, false)
+	candidates, err := d.planAccountsForInstance(site, inst, RoutingModeFailover)
 	if err != nil {
 		return nil, err
 	}
-	models, err := d.cachedOrLiveModels(ctx, site, acct, inst, true)
-	if err != nil {
-		if freeOnly {
-			return nil, fmt.Errorf("开启「仅使用免费模型」时无法拉取实时计费清单：%w", err)
+	// 优先用可查询实时模型配置（/v3/config）的账号拉取，避免混合池里普通 API Key 抢先返回无计费信息的内置兜底列表。
+	ordered := make([]Account, 0, len(candidates))
+	var fallbackKeys []Account
+	for _, cand := range candidates {
+		c := cand
+		if canFetchRemoteConfig(&c) {
+			ordered = append(ordered, c)
+		} else {
+			fallbackKeys = append(fallbackKeys, c)
 		}
-		models = builtinModelsForSite(site)
 	}
-	return toProtocolModels(models, freeOnly), nil
+	ordered = append(ordered, fallbackKeys...)
+
+	var lastAuthErr error
+	var lastModelErr error
+	hadFreshAccount := false
+	for _, cand := range ordered {
+		acct, aErr := d.ensureFreshAccountByID(ctx, site, inst.InstanceDataDir, cand.ID, false)
+		if aErr != nil {
+			lastAuthErr = aErr
+			continue
+		}
+		hadFreshAccount = true
+		models, mErr := d.cachedOrLiveModels(ctx, site, acct, inst, true)
+		if mErr == nil {
+			return toProtocolModels(models, freeOnly), nil
+		}
+		lastModelErr = mErr
+	}
+	if !hadFreshAccount {
+		return nil, lastAuthErr
+	}
+	if freeOnly {
+		return nil, fmt.Errorf("开启「仅使用免费模型」时无法拉取实时计费清单：%w", lastModelErr)
+	}
+	return toProtocolModels(builtinModelsForSite(site), freeOnly), nil
+}
+
+func (d *Driver) planAccountsForInstance(site Site, inst protocol.InstanceContext, mode RoutingMode) ([]Account, error) {
+	mu := d.instanceLock(inst.InstanceDataDir)
+	mu.Lock()
+	store, err := readAccountStore(inst.InstanceDataDir)
+	mu.Unlock()
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s 凭据失败：%w", site.Name, err)
+	}
+	if len(store.Accounts) == 0 {
+		return nil, fmt.Errorf("%s 尚未登录，请在供应商详情中完成账号认证", site.Name)
+	}
+	candidates := d.router.planCandidates(instanceRouterKey(inst), store, mode, d.now())
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("%s 已保存的 %d 个账号均已失效，请在供应商详情中重新登录", site.Name, len(store.Accounts))
+	}
+	return candidates, nil
 }
 
 // ---- Request Execution ----
@@ -498,7 +628,7 @@ func (s *upstreamSender) sendWithAuthRetry(ctx context.Context, payloadObj map[s
 	}
 	_ = resp.Body.Close()
 	s.renewed = true
-	nextAcct, rErr := s.driver.ensureFreshAccount(ctx, s.site, s.req.Instance.InstanceDataDir, true)
+	nextAcct, rErr := s.driver.ensureFreshAccountByID(ctx, s.site, s.req.Instance.InstanceDataDir, s.acct.ID, true)
 	if rErr != nil {
 		return nil, rErr
 	}
@@ -568,30 +698,56 @@ func (s *upstreamSender) retryChannelRefused(ctx context.Context, bodyObj map[st
 	return nil, errText, false, nil
 }
 
-func (d *Driver) executeUpstream(ctx context.Context, req protocol.HTTPRequest) (*http.Response, bool, *extraTap, *protocol.HTTPResponse, error) {
-	site := d.siteForInstance(req.Instance)
-	freeOnly := instanceBool(req.Instance.InstanceConfig, "freeOnly", false)
-	hideAgent := instanceBool(req.Instance.InstanceConfig, "hideAgentIdentity", true)
-
-	acct, err := d.ensureFreshAccount(ctx, site, req.Instance.InstanceDataDir, false)
-	if err != nil {
-		return nil, false, nil, nil, err
-	}
-
+func decodeRequestJSONObject(raw []byte) (map[string]any, error) {
 	var bodyObj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(req.Body))
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&bodyObj); err != nil {
-		return nil, false, nil, nil, fmt.Errorf("invalid JSON request body: %w", err)
+		return nil, fmt.Errorf("invalid JSON request body: %w", err)
 	}
-	modelID := firstNonEmpty(strOf(bodyObj["model"]), req.ModelID)
-	native := req.Protocol == "anthropic_latest" || req.Protocol == "anthropic_legacy" || strings.HasSuffix(strings.TrimSpace(req.Path), "/messages")
+	if bodyObj == nil {
+		return nil, fmt.Errorf("invalid JSON request body: empty object")
+	}
+	return bodyObj, nil
+}
 
+type accountAttemptOutcome struct {
+	resp       *http.Response
+	tap        *extraTap
+	directResp *protocol.HTTPResponse
+	err        error
+	failover   bool
+}
+
+func (d *Driver) tryAccountUpstream(
+	ctx context.Context,
+	site Site,
+	instKey string,
+	req protocol.HTTPRequest,
+	cand Account,
+	modelID string,
+	native bool,
+	freeOnly bool,
+	hideAgent bool,
+) accountAttemptOutcome {
+	acct, aErr := d.ensureFreshAccountByID(ctx, site, req.Instance.InstanceDataDir, cand.ID, false)
+	if aErr != nil {
+		d.router.recordFailure(instKey, cand.ID, failoverAuth, 0, "凭据刷新失败", d.now())
+		return accountAttemptOutcome{err: aErr, failover: true}
+	}
 	defaultEffort, directResp := d.resolveModelAllowance(ctx, site, acct, req.Instance, modelID, native, freeOnly)
 	if directResp != nil {
-		return nil, native, nil, directResp, nil
+		if directResp.StatusCode == http.StatusNotFound {
+			return accountAttemptOutcome{directResp: directResp}
+		}
+		d.router.recordFailure(instKey, acct.ID, failoverServer, 0, "拉取模型清单失败", d.now())
+		return accountAttemptOutcome{directResp: directResp, failover: true}
 	}
 
+	bodyObj, bErr := decodeRequestJSONObject(req.Body)
+	if bErr != nil {
+		return accountAttemptOutcome{err: bErr}
+	}
 	extraScope := ""
 	convKey, turnKey := conversationAndTurnKeys(bodyObj)
 	if native {
@@ -605,6 +761,98 @@ func (d *Driver) executeUpstream(ctx context.Context, req protocol.HTTPRequest) 
 		}
 	}
 
+	resp, sendErr := d.sendForAccount(ctx, site, acct, req, modelID, convKey, turnKey, native, bodyObj)
+	if sendErr != nil {
+		kind := classifyTransportError(ctx, sendErr)
+		if kind == failoverNone {
+			return accountAttemptOutcome{err: sendErr}
+		}
+		d.router.recordFailure(instKey, acct.ID, kind, 0, sendErr.Error(), d.now())
+		return accountAttemptOutcome{err: sendErr, failover: true}
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		d.router.recordSuccess(instKey, acct.ID)
+		var tap *extraTap
+		if !native && extraScope != "" {
+			tap = newExtraTap(d.extras, extraScope)
+		}
+		return accountAttemptOutcome{resp: resp, tap: tap}
+	}
+
+	errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBytes))
+	_ = resp.Body.Close()
+	kind, retryAfter, reason := classifyUpstreamResponse(resp.StatusCode, resp.Header, errBody)
+	if kind == failoverNone {
+		resp.Body = io.NopCloser(bytes.NewReader(errBody))
+		return accountAttemptOutcome{resp: resp}
+	}
+	d.router.recordFailure(instKey, acct.ID, kind, retryAfter, reason, d.now())
+	return accountAttemptOutcome{
+		directResp: &protocol.HTTPResponse{
+			StatusCode: resp.StatusCode,
+			Headers:    cloneCleanHeaders(resp.Header),
+			Body:       errBody,
+		},
+		failover: true,
+	}
+}
+
+// executeUpstream 按配置的多账号策略（顺序 / 随机 / 故障自动切换）调度请求；
+// 仅在尚未向宿主下发 2xx 响应头之前触发跨号故障转移，保证流式输出绝不在中途切换账号。
+func (d *Driver) executeUpstream(ctx context.Context, req protocol.HTTPRequest) (*http.Response, bool, *extraTap, *protocol.HTTPResponse, error) {
+	site := d.siteForInstance(req.Instance)
+	freeOnly := instanceBool(req.Instance.InstanceConfig, "freeOnly", false)
+	hideAgent := instanceBool(req.Instance.InstanceConfig, "hideAgentIdentity", true)
+	mode := parseRoutingMode(req.Instance.InstanceConfig)
+	instKey := instanceRouterKey(req.Instance)
+
+	probeObj, err := decodeRequestJSONObject(req.Body)
+	if err != nil {
+		return nil, false, nil, nil, err
+	}
+	modelID := firstNonEmpty(strOf(probeObj["model"]), req.ModelID)
+	native := req.Protocol == "anthropic_latest" || req.Protocol == "anthropic_legacy" || strings.HasSuffix(strings.TrimSpace(req.Path), "/messages")
+
+	candidates, err := d.planAccountsForInstance(site, req.Instance, mode)
+	if err != nil {
+		return nil, native, nil, nil, err
+	}
+
+	var lastFailResp *protocol.HTTPResponse
+	var lastErr error
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			return nil, native, nil, nil, ctx.Err()
+		}
+		out := d.tryAccountUpstream(ctx, site, instKey, req, cand, modelID, native, freeOnly, hideAgent)
+		if !out.failover {
+			return out.resp, native, out.tap, out.directResp, out.err
+		}
+		if out.directResp != nil {
+			lastFailResp = out.directResp
+		}
+		if out.err != nil {
+			lastErr = out.err
+		}
+	}
+
+	if lastFailResp != nil {
+		return nil, native, nil, lastFailResp, nil
+	}
+	return nil, native, nil, nil, lastErr
+}
+
+func (d *Driver) sendForAccount(
+	ctx context.Context,
+	site Site,
+	acct *Account,
+	req protocol.HTTPRequest,
+	modelID string,
+	convKey string,
+	turnKey string,
+	native bool,
+	bodyObj map[string]any,
+) (*http.Response, error) {
 	sender := &upstreamSender{
 		driver:  d,
 		site:    site,
@@ -617,22 +865,13 @@ func (d *Driver) executeUpstream(ctx context.Context, req protocol.HTTPRequest) 
 	}
 	resp, err := sender.sendWithAuthRetry(ctx, bodyObj)
 	if err != nil {
-		return nil, native, nil, nil, err
+		return nil, err
 	}
 	resp, err = sender.retryOnAnthropicSignature(ctx, resp, bodyObj)
 	if err != nil {
-		return nil, native, nil, nil, err
+		return nil, err
 	}
-	resp, err = sender.retryOnChatBadRequest(ctx, resp, bodyObj)
-	if err != nil {
-		return nil, native, nil, nil, err
-	}
-
-	var tap *extraTap
-	if !native && extraScope != "" {
-		tap = newExtraTap(d.extras, extraScope)
-	}
-	return resp, native, tap, nil, nil
+	return sender.retryOnChatBadRequest(ctx, resp, bodyObj)
 }
 
 func cloneCleanHeaders(h http.Header) map[string][]string {
@@ -660,7 +899,7 @@ func (d *Driver) ExecuteHTTP(ctx context.Context, req protocol.HTTPRequest) (pro
 
 	headers := cloneCleanHeaders(resp.Header)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBytes))
 		if err != nil {
 			return protocol.HTTPResponse{}, err
 		}
@@ -700,7 +939,7 @@ func (d *Driver) ExecuteHTTPStream(ctx context.Context, req protocol.HTTPRequest
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamErrorBytes))
 		if err != nil {
 			return err
 		}
