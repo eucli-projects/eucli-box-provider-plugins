@@ -29,7 +29,7 @@
 | 模块 / 工具 | 干嘛的 | 什么时候翻阅 |
 | --- | --- | --- |
 | [共享支撑底座 (`common/`)](.dev-tools/common/README.md) | 零依赖公共支撑：自隔离会话、进程树回收、哨兵目录、零污染守卫、造数引擎与 CI 路由 | 维护或扩展仓库级验证原子时 |
-| [跨平台动作执行器 (`run-actions`)](.dev-tools/cmd/run-actions/README.md) | 按 `eucli-run.json` 顺序编排薄封装动作并带循环调用栈保护 | 维护分层验证入口时 |
+| [跨平台动作执行器 (`run-actions`)](.dev-tools/cmd/run-actions/README.md) | 按 `eucli-run.json` 顺序或有界并行编排薄封装动作并带循环调用栈保护 | 维护分层验证入口时 |
 | [云端 CI 路由器 (`ci-route`)](.dev-tools/cmd/ci-route/README.md) | 将 `verify-all` / `verify-instances` 默认路由云端 CI 并保留 `*-local` 兜底 | 排查云端验证路由或离线兜底时 |
 | [测试数据生成器 (`eucli-testdata`)](.dev-tools/cmd/eucli-testdata/README.md) | 确定性外部目录测试数据生成器（`list` / `generate` / `clean`） | 准备隔离测试数据时 |
 
@@ -86,4 +86,4 @@ node <eucli-box-release-workflows>/bin/box-release.mjs --core <release-workflows
 
 首批两款供应商插件的协议适配设计参考并移植自 `magpie-community/plugins`（MIT License）的 `@magpie-community/opencode-zen-free-auth` 与 `@magpie-community/opencode-workbuddy-auth`，使用 Go 完全重写为原生单文件可执行程序。
 
-<!-- edm-dep: eucli-run.json @ 4194695ca794 -->
+<!-- edm-dep: eucli-run.json @ adc4be570d03 -->
